@@ -74,14 +74,47 @@ TEST(MessageTests, PreserveLegacyPercentAndMultilineData) {
   EXPECT_EQ(Message::Serialize(decoded), legacy);
 }
 
+TEST(MessageTests, EscapedWireFormat) {
+  struct Fixture {
+    std::string data;
+    std::string path;
+    std::string newPath;
+    std::string wire;
+  };
+  const Fixture fixtures[] = {
+      {std::string("a\0b", 3), "/file", "",
+       "escaped1|1||||0|0|0|0|0|0|0|a%00b|/file|"},
+      {"literal%00\n", "/file|name", "",
+       "escaped1|1||||0|0|0|0|0|0|0|literal%2500%0A|/file%7Cname|"},
+      {"", "/file", "/new\nname",
+       "escaped1|1||||0|0|0|0|0|0|0||/file|/new%0Aname"},
+  };
+
+  for (const auto &fixture : fixtures) {
+    SCOPED_TRACE(fixture.wire);
+    Message request{};
+    request._Type = MessageType::WriteFile;
+    request._Data = fixture.data;
+    request._Path = fixture.path;
+    request._NewPath = fixture.newPath;
+    EXPECT_EQ(Message::Serialize(request), fixture.wire);
+
+    const auto decoded = Message::Deserialize(fixture.wire);
+    EXPECT_EQ(decoded._Type, request._Type);
+    EXPECT_EQ(decoded._Data, fixture.data);
+    EXPECT_EQ(decoded._Path, fixture.path);
+    EXPECT_EQ(decoded._NewPath, fixture.newPath);
+  }
+}
+
 TEST(MessageTests, RejectMalformedEscapedFields) {
-  EXPECT_THROW(Message::Deserialize("escaped1|1||||0|0|0|0|0|0|%0|/test|"),
+  EXPECT_THROW(Message::Deserialize("escaped1|1||||0|0|0|0|0|0|0|%0|/test|"),
                std::runtime_error);
-  EXPECT_THROW(Message::Deserialize("escaped1|1||||0|0|0|0|0|0|%GG|/test|"),
+  EXPECT_THROW(Message::Deserialize("escaped1|1||||0|0|0|0|0|0|0|%GG|/test|"),
                std::runtime_error);
-  EXPECT_THROW(Message::Deserialize("escaped1|1||||0|0|0|0|0|0||/test"),
+  EXPECT_THROW(Message::Deserialize("escaped1|1||||0|0|0|0|0|0|0||/test"),
                std::runtime_error);
-  EXPECT_THROW(Message::Deserialize("escaped1|1||||0|0|0|0|0|0|x|y|/test|"),
+  EXPECT_THROW(Message::Deserialize("escaped1|1||||0|0|0|0|0|0|0|x|y|/test|"),
                std::runtime_error);
   EXPECT_THROW(Message::Deserialize(""), std::runtime_error);
 }
