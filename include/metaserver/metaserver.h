@@ -409,11 +409,12 @@ public:
                    uint64_t size_to_read, std::string &out_data,
                    uint64_t &out_size_read);
   /**
-   * @brief Writes data to a file and propagates the update to all replicas.
+   * @brief Writes to the primary and attempts secondary replication.
    *
-   * The primary node receives the data first and then replicates it to
-   * secondary nodes. Metadata such as file size and content hash are updated
-   * accordingly.
+   * Writes to the same pathname are serialized in this manager. A nonempty
+   * write updates size and hash only after the primary confirms it. Secondary
+   * replication remains best effort. An empty write to an existing file is a
+   * no-op. A lost reply can leave the result on disk ambiguous.
    *
    * @param filename        Name of the file to modify.
    * @param offset          Byte offset within the file where the write begins.
