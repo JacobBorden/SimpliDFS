@@ -17,6 +17,7 @@
 #include "utilities/server.h"
 #include <algorithm> // For std::min, std::remove
 #include <cerrno>    // For ENOENT, EACCES etc.
+#include <charconv>
 #include <chrono>
 #include <fcntl.h> // For open flags like O_RDONLY, O_WRONLY
 #include <iomanip>
@@ -566,8 +567,23 @@ int MetadataManager::writeFileData(const std::string &filename, int64_t offset,
   for (size_t i = 1; i < nodeAddrs.size(); ++i) {
     const std::string &replicaID = nodeAddrs[i].first;
     const std::string &replicaAddr = nodeAddrs[i].second;
-    std::string replicaIp = replicaAddr.substr(0, replicaAddr.find(':'));
-    int replicaPort = std::stoi(replicaAddr.substr(replicaAddr.find(':') + 1));
+    const auto replicaSeparator = replicaAddr.find(':');
+    const auto *portEnd = replicaAddr.data() + replicaAddr.size();
+    const auto *portBegin = replicaSeparator == std::string::npos
+                                ? portEnd
+                                : replicaAddr.data() + replicaSeparator + 1;
+    int replicaPort = 0;
+    const auto [parsedEnd, error] =
+        std::from_chars(portBegin, portEnd, replicaPort);
+    if (replicaSeparator == 0 || error != std::errc{} || parsedEnd != portEnd ||
+        replicaPort <= 0 || replicaPort > 65535) {
+      Logger::getInstance().log(
+          LogLevel::ERROR,
+          "[MetadataManager] Invalid address for replica " + replicaID);
+      healthCache_.recordFailure(replicaID);
+      continue;
+    }
+    const auto replicaIp = replicaAddr.substr(0, replicaSeparator);
 
     Message replicateMsg;
     replicateMsg._Type = MessageType::ReplicateFileCommand;

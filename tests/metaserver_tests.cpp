@@ -254,6 +254,39 @@ TEST_F(MetadataManagerTest, PrimaryWriteFailurePreservesSizeAndHash) {
   EXPECT_EQ(secondary2.received.back(), MessageType::ReceiveFileCommand);
 }
 
+TEST_F(MetadataManagerTest, InvalidSecondaryEndpointsPreservePrimaryAck) {
+  const std::string filename = "invalid-secondary.txt";
+  const std::vector<std::string> nodes = {"Primary", "Replica1", "Replica2"};
+  metadataManager.registerNode(nodes[0], "127.0.0.1", 19011);
+  metadataManager.registerNode(nodes[1], "127.0.0.1", 19012);
+  metadataManager.registerNode(nodes[2], "127.0.0.1", 19013);
+  DummyServer primary(19011, 2);
+  DummyServer secondary1(19012, 1), secondary2(19013, 1);
+  EXPECT_EQ(metadataManager.addFile(filename, nodes, 0644), 0);
+  secondary1.stop();
+  secondary2.stop();
+
+  // Simulate invalid addresses in the registry after the file was created.
+  metadataManager.registerNode(nodes[1], "127.0.0.1:bad-port", 19012);
+  metadataManager.registerNode(nodes[2], "127.0.0.1", 65536);
+
+  uint64_t written = 0;
+  EXPECT_NO_THROW(
+      EXPECT_EQ(metadataManager.writeFileData(filename, 4, "new", written), 0));
+  primary.stop();
+
+  EXPECT_EQ(written, 3u);
+  uint32_t mode = 0, uid = 0, gid = 0;
+  uint64_t size = 0;
+  EXPECT_EQ(metadataManager.getFileAttributes(filename, mode, uid, gid, size),
+            0);
+  EXPECT_EQ(size, 7u);
+  EXPECT_FALSE(metadataManager.getFileHash(filename).empty());
+  EXPECT_EQ(metadataManager.getNodeHealthState(nodes[0]), NodeState::ALIVE);
+  EXPECT_EQ(metadataManager.getNodeHealthState(nodes[1]), NodeState::SUSPECT);
+  EXPECT_EQ(metadataManager.getNodeHealthState(nodes[2]), NodeState::SUSPECT);
+}
+
 TEST_F(MetadataManagerTest, LoadNodeRegistrySkipsOutOfRangeTimestamps) {
   struct SnapshotFiles {
     const char *metadata = "range_test_metadata.dat";
