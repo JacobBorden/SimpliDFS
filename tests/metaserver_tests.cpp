@@ -1,12 +1,15 @@
 // Unit Tests for MetadataManager
-#include "gtest/gtest.h"
-#include "metaserver/metaserver.h"
 #include "cluster/NodeHealthCache.h"
+#include "metaserver/metaserver.h"
 #include "utilities/blockio.hpp"
+#include "utilities/message.h"
 #include "utilities/metrics.h"
 #include "utilities/server.h"
-#include <thread>
-#include "utilities/message.h"
+#include "gtest/gtest.h"
+#include <cerrno>
+#include <cstdio>
+#include <fstream>
+#include <limits>
 #include <thread>
 
 // Test Fixture for MetadataManager
@@ -18,21 +21,37 @@ protected:
         Networking::Server server;
         std::thread th;
         std::vector<MessageType> received;
-        DummyServer(int port, int expected)
+        DummyServer(int port, int expected,
+                    std::vector<std::string> writeReplies = {})
             : server(port) {
-            server.startListening();
-            th = std::thread([this, expected](){
-                for(int i=0;i<expected;i++) {
-                    auto conn = server.Accept();
-                    auto raw = server.Receive(conn);
-                    if(!raw.empty()) {
-                        Message msg = Message::Deserialize(std::string(raw.begin(), raw.end()));
-                        received.push_back(msg._Type);
-                    }
-                    server.Send("", conn);
+          server.startListening();
+          th = std::thread([this, expected,
+                            replies = std::move(writeReplies)]() {
+            size_t writeCount = 0;
+            for (int i = 0; i < expected; i++) {
+              auto conn = server.Accept();
+              auto raw = server.Receive(conn);
+              std::string reply;
+              if (!raw.empty()) {
+                Message msg =
+                    Message::Deserialize(std::string(raw.begin(), raw.end()));
+                received.push_back(msg._Type);
+                if (msg._Type == MessageType::WriteFile &&
+                    !msg._Content.empty()) {
+                  reply =
+                      writeCount < replies.size()
+                          ? replies[writeCount++]
+                          : "File " + msg._Filename + " written successfully.";
+                  if (reply.empty()) {
                     server.DisconnectClient(conn);
+                    continue;
+                  }
                 }
-            });
+              }
+              server.Send(reply.c_str(), conn);
+              server.DisconnectClient(conn);
+            }
+          });
         }
         void stop() {
             if(th.joinable()) th.join();
@@ -194,6 +213,125 @@ TEST_F(MetadataManagerTest, SaveLoadMetadataWithModesAndSizes) {
     s1.stop(); s2.stop(); s3.stop();
 }
 
+TEST_F(MetadataManagerTest, PrimaryWriteFailurePreservesSizeAndHash) {
+  const std::string filename = "primary-write.txt";
+  const std::vector<std::string> nodes = {"Primary", "Replica1", "Replica2"};
+  metadataManager.registerNode(nodes[0], "127.0.0.1", 19001);
+  metadataManager.registerNode(nodes[1], "127.0.0.1", 19002);
+  metadataManager.registerNode(nodes[2], "127.0.0.1", 19003);
+  DummyServer primary(19001, 8,
+                      {"File primary-write.txt written successfully.",
+                       "Access denied", "Error: Unable to write file.", "",
+                       "unexpected reply"});
+  DummyServer secondary1(19002, 2), secondary2(19003, 2);
+
+  EXPECT_EQ(metadataManager.addFile(filename, nodes, 0644), 0);
+  uint64_t written = 99;
+  EXPECT_EQ(metadataManager.writeFileData(filename, 0, "old", written), 0);
+  EXPECT_EQ(written, 3u);
+  const auto hash = metadataManager.getFileHash(filename);
+  EXPECT_FALSE(hash.empty());
+
+  EXPECT_EQ(metadataManager.writeFileData(filename, 4096, "", written), 0);
+  EXPECT_EQ(written, 0u);
+  for (int expected : {EACCES, EIO, EIO, EIO}) {
+    SCOPED_TRACE(expected);
+    written = 99;
+    EXPECT_EQ(metadataManager.writeFileData(filename, 4096, "new", written),
+              expected);
+    EXPECT_EQ(written, 0u);
+    uint32_t mode = 0, uid = 0, gid = 0;
+    uint64_t size = 0;
+    EXPECT_EQ(metadataManager.getFileAttributes(filename, mode, uid, gid, size),
+              0);
+    EXPECT_EQ(size, 3u);
+    EXPECT_EQ(metadataManager.getFileHash(filename), hash);
+  }
+  primary.stop();
+  secondary1.stop();
+  secondary2.stop();
+  EXPECT_EQ(secondary1.received.back(), MessageType::ReceiveFileCommand);
+  EXPECT_EQ(secondary2.received.back(), MessageType::ReceiveFileCommand);
+}
+
+TEST_F(MetadataManagerTest, InvalidSecondaryEndpointsPreservePrimaryAck) {
+  const std::string filename = "invalid-secondary.txt";
+  const std::vector<std::string> nodes = {"Primary", "Replica1", "Replica2"};
+  metadataManager.registerNode(nodes[0], "127.0.0.1", 19011);
+  metadataManager.registerNode(nodes[1], "127.0.0.1", 19012);
+  metadataManager.registerNode(nodes[2], "127.0.0.1", 19013);
+  DummyServer primary(19011, 2);
+  DummyServer secondary1(19012, 1), secondary2(19013, 1);
+  EXPECT_EQ(metadataManager.addFile(filename, nodes, 0644), 0);
+  secondary1.stop();
+  secondary2.stop();
+
+  // Simulate invalid addresses in the registry after the file was created.
+  metadataManager.registerNode(nodes[1], "127.0.0.1:bad-port", 19012);
+  metadataManager.registerNode(nodes[2], "127.0.0.1", 65536);
+
+  uint64_t written = 0;
+  EXPECT_NO_THROW(
+      EXPECT_EQ(metadataManager.writeFileData(filename, 4, "new", written), 0));
+  primary.stop();
+
+  EXPECT_EQ(written, 3u);
+  uint32_t mode = 0, uid = 0, gid = 0;
+  uint64_t size = 0;
+  EXPECT_EQ(metadataManager.getFileAttributes(filename, mode, uid, gid, size),
+            0);
+  EXPECT_EQ(size, 7u);
+  EXPECT_FALSE(metadataManager.getFileHash(filename).empty());
+  EXPECT_EQ(metadataManager.getNodeHealthState(nodes[0]), NodeState::ALIVE);
+  EXPECT_EQ(metadataManager.getNodeHealthState(nodes[1]), NodeState::SUSPECT);
+  EXPECT_EQ(metadataManager.getNodeHealthState(nodes[2]), NodeState::SUSPECT);
+}
+
+TEST_F(MetadataManagerTest, LoadNodeRegistrySkipsOutOfRangeTimestamps) {
+  struct SnapshotFiles {
+    const char *metadata = "range_test_metadata.dat";
+    const char *registry = "range_test_registry.dat";
+
+    ~SnapshotFiles() {
+      std::remove(metadata);
+      std::remove(registry);
+    }
+  } files;
+
+  {
+    std::ofstream metadata(files.metadata);
+    ASSERT_TRUE(metadata);
+    std::ofstream registry(files.registry);
+    ASSERT_TRUE(registry);
+    const std::string aboveMax =
+        std::to_string(std::numeric_limits<long>::max()) + "0";
+    const std::string belowMin =
+        std::to_string(std::numeric_limits<long>::min()) + "0";
+    const auto writeRecord = [&](const char *id, const std::string &registered,
+                                 const std::string &heartbeat) {
+      registry << id << METADATA_SEPARATOR << "127.0.0.1:1234"
+               << METADATA_SEPARATOR << registered << METADATA_SEPARATOR
+               << heartbeat << METADATA_SEPARATOR << "1\n";
+    };
+    writeRecord("Before", "1", "2");
+    writeRecord("InvalidRegistration", aboveMax, "2");
+    writeRecord("InvalidHeartbeat", "1", belowMin);
+    writeRecord("After", "3", "4");
+    registry.close();
+    ASSERT_TRUE(registry);
+  }
+
+  ASSERT_NO_THROW(metadataManager.loadMetadata(files.metadata, files.registry));
+  EXPECT_TRUE(metadataManager.isNodeRegistered("Before"));
+  EXPECT_FALSE(metadataManager.isNodeRegistered("InvalidRegistration"));
+  EXPECT_FALSE(metadataManager.isNodeRegistered("InvalidHeartbeat"));
+  ASSERT_TRUE(metadataManager.isNodeRegistered("After"));
+  const auto last = metadataManager.getNodeInfo("After");
+  EXPECT_EQ(last.registrationTime, 3);
+  EXPECT_EQ(last.lastHeartbeat, 4);
+  EXPECT_TRUE(last.isAlive);
+}
+
 TEST_F(MetadataManagerTest, InsufficientNodesAddFileFails) {
     metadataManager.registerNode("Node1", "127.0.0.1", 11001);
     metadataManager.registerNode("Node2", "127.0.0.1", 11002);
@@ -305,8 +443,13 @@ TEST_F(MetadataManagerTest, ReadFileDataReturnsWrittenContent) {
                         Message m = Message::Deserialize(std::string(raw.begin(), raw.end()));
                         if (m._Type == MessageType::ReadFile) {
                             server.Send(payload.c_str(), c);
+                        } else if (m._Type == MessageType::WriteFile &&
+                                   !m._Content.empty()) {
+                          const auto reply =
+                              "File " + m._Filename + " written successfully.";
+                          server.Send(reply.c_str(), c);
                         } else {
-                            server.Send("", c);
+                          server.Send("", c);
                         }
                     } else {
                         server.Send("", c);

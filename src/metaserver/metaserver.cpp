@@ -17,6 +17,7 @@
 #include "utilities/server.h"
 #include <algorithm> // For std::min, std::remove
 #include <cerrno>    // For ENOENT, EACCES etc.
+#include <charconv>
 #include <chrono>
 #include <fcntl.h> // For open flags like O_RDONLY, O_WRONLY
 #include <iomanip>
@@ -479,6 +480,7 @@ int MetadataManager::readFileData(const std::string &filename, int64_t offset,
 int MetadataManager::writeFileData(const std::string &filename, int64_t offset,
                                    const std::string &data_to_write,
                                    uint64_t &out_size_written) {
+  out_size_written = 0;
   if (!waitForFileMetadata(filename)) {
     return ENOENT;
   }
@@ -486,57 +488,34 @@ int MetadataManager::writeFileData(const std::string &filename, int64_t offset,
   auto file_lock = getFileWriteLock(filename);
   std::lock_guard<std::mutex> file_guard(*file_lock);
 
+  std::vector<std::string> nodes;
   std::vector<std::pair<std::string, std::string>> nodeAddrs;
-  std::unique_lock<std::mutex> lock(metadataMutex);
-  Logger::getInstance().log(
-      LogLevel::DEBUG,
-      "[MetadataManager] writeFileData: dispatching write for " + filename);
-
-  out_size_written = data_to_write.length();
-  if (offset < 0)
-    offset = 0; // Treat negative offset as 0 for this logic
-
-  uint64_t write_end_offset = static_cast<uint64_t>(offset) + out_size_written;
-
-  // Update file size if this write extends the file
-  if (!fileSizes.count(filename) || write_end_offset > fileSizes.at(filename)) {
-    fileSizes[filename] = write_end_offset;
-    Logger::getInstance().log(LogLevel::INFO,
-                              "[MetadataManager] File " + filename +
-                                  " size updated to " +
-                                  std::to_string(fileSizes[filename]));
-    markDirty();
-  }
-
-  // Update hash based on this write (simplified: hash only written data)
   {
-    BlockIO bio;
-    std::vector<std::byte> bytes;
-    for (char c : data_to_write)
-      bytes.push_back(std::byte(c));
-    if (!bytes.empty())
-      bio.ingest(bytes.data(), bytes.size());
-    DigestResult dr = bio.finalize_hashed();
-    fileHashes[filename] = dr.cid;
-  }
-
-  uint64_t current_size = fileSizes[filename];
-  // Prepare node addresses for network operations then release lock
-  const auto nodes = fileMetadata[filename];
-  for (const auto &n : nodes) {
-    auto it = registeredNodes.find(n);
-    if (it != registeredNodes.end()) {
-      nodeAddrs.emplace_back(n, it->second.nodeAddress);
+    std::lock_guard<std::mutex> lock(metadataMutex);
+    const auto file = fileMetadata.find(filename);
+    if (file == fileMetadata.end())
+      return ENOENT;
+    if (data_to_write.empty())
+      return 0;
+    nodes = file->second;
+    if (nodes.empty() || !registeredNodes.count(nodes.front()))
+      return EIO;
+    for (const auto &node : nodes) {
+      const auto it = registeredNodes.find(node);
+      if (it != registeredNodes.end())
+        nodeAddrs.emplace_back(node, it->second.nodeAddress);
     }
   }
-  lock.unlock();
 
-  // Send write command to the primary node (first in replica list)
-  if (!nodeAddrs.empty()) {
-    const std::string &primaryID = nodeAddrs.front().first;
-    const std::string &addr = nodeAddrs.front().second;
-    std::string ip = addr.substr(0, addr.find(':'));
-    int port = std::stoi(addr.substr(addr.find(':') + 1));
+  offset = std::max<int64_t>(offset, 0);
+  const auto &[primaryID, addr] = nodeAddrs.front();
+  const auto separator = addr.find(':');
+  const auto ip = addr.substr(0, separator);
+  int port;
+  try {
+    if (separator == std::string::npos)
+      throw std::invalid_argument("missing port");
+    port = std::stoi(addr.substr(separator + 1));
 
     Message writeMsg;
     writeMsg._Type = MessageType::WriteFile;
@@ -544,70 +523,108 @@ int MetadataManager::writeFileData(const std::string &filename, int64_t offset,
     writeMsg._Content = data_to_write;
     writeMsg._Offset = offset;
 
+    Networking::Client client(ip.c_str(), port);
+    const std::string request = Message::Serialize(writeMsg);
+    if (client.Send(request.c_str()) < 0)
+      throw std::runtime_error("could not send request");
+    const auto reply = client.Receive();
+    const std::string response(reply.begin(), reply.end());
+    if (response == "Access denied")
+      return EACCES;
+    if (response != "File " + filename + " written successfully.")
+      throw std::runtime_error("write was not confirmed");
+    healthTracker_.recordSuccess(primaryID);
+    healthCache_.recordSuccess(primaryID);
+  } catch (const std::exception &e) {
+    Logger::getInstance().log(LogLevel::ERROR,
+                              "[MetadataManager] Primary write failed on " +
+                                  primaryID + ": " + e.what());
+    healthCache_.recordFailure(primaryID);
+    return EIO;
+  }
+
+  // The existing node reply confirms the write operation, without a
+  // durability guarantee. Do not publish size or hash before that reply.
+  {
+    BlockIO bio;
+    bio.ingest(reinterpret_cast<const std::byte *>(data_to_write.data()),
+               data_to_write.size());
+    auto digest = bio.finalize_hashed();
+    std::lock_guard<std::mutex> lock(metadataMutex);
+    const auto file = fileMetadata.find(filename);
+    if (file == fileMetadata.end() || file->second != nodes)
+      return EIO;
+    auto &size = fileSizes[filename];
+    const auto end = static_cast<uint64_t>(offset) +
+                     static_cast<uint64_t>(data_to_write.size());
+    size = std::max(size, end);
+    fileHashes[filename] = std::move(digest.cid);
+    markDirty();
+  }
+  out_size_written = data_to_write.size();
+
+  // Replicate to other nodes
+  for (size_t i = 1; i < nodeAddrs.size(); ++i) {
+    const std::string &replicaID = nodeAddrs[i].first;
+    const std::string &replicaAddr = nodeAddrs[i].second;
+    const auto replicaSeparator = replicaAddr.find(':');
+    const auto *portEnd = replicaAddr.data() + replicaAddr.size();
+    const auto *portBegin = replicaSeparator == std::string::npos
+                                ? portEnd
+                                : replicaAddr.data() + replicaSeparator + 1;
+    int replicaPort = 0;
+    const auto [parsedEnd, error] =
+        std::from_chars(portBegin, portEnd, replicaPort);
+    if (replicaSeparator == 0 || error != std::errc{} || parsedEnd != portEnd ||
+        replicaPort <= 0 || replicaPort > 65535) {
+      Logger::getInstance().log(
+          LogLevel::ERROR,
+          "[MetadataManager] Invalid address for replica " + replicaID);
+      healthCache_.recordFailure(replicaID);
+      continue;
+    }
+    const auto replicaIp = replicaAddr.substr(0, replicaSeparator);
+
+    Message replicateMsg;
+    replicateMsg._Type = MessageType::ReplicateFileCommand;
+    replicateMsg._Filename = filename;
+    replicateMsg._NodeAddress = replicaAddr;
+    replicateMsg._Content = primaryID;
+
+    Message receiveMsg;
+    receiveMsg._Type = MessageType::ReceiveFileCommand;
+    receiveMsg._Filename = filename;
+    receiveMsg._NodeAddress = addr;
+    receiveMsg._Content = replicaID;
+
     try {
-      Networking::Client client(ip.c_str(), port);
-      client.Send(Message::Serialize(writeMsg).c_str());
-      (void)client.Receive();
-      client.Disconnect();
+      Networking::Client clientPrimary(ip.c_str(), port);
+      clientPrimary.Send(Message::Serialize(replicateMsg).c_str());
+      (void)clientPrimary.Receive();
+      clientPrimary.Disconnect();
       healthTracker_.recordSuccess(primaryID);
       healthCache_.recordSuccess(primaryID);
     } catch (const std::exception &e) {
       Logger::getInstance().log(
           LogLevel::ERROR,
-          "[MetadataManager] Failed to send write to primary node " +
-              primaryID + ": " + e.what());
+          "[MetadataManager] Failed to send replicate command to " + primaryID +
+              ": " + e.what());
       healthCache_.recordFailure(primaryID);
     }
 
-    // Replicate to other nodes
-    for (size_t i = 1; i < nodeAddrs.size(); ++i) {
-      const std::string &replicaID = nodeAddrs[i].first;
-      const std::string &replicaAddr = nodeAddrs[i].second;
-      std::string replicaIp = replicaAddr.substr(0, replicaAddr.find(':'));
-      int replicaPort =
-          std::stoi(replicaAddr.substr(replicaAddr.find(':') + 1));
-
-      Message replicateMsg;
-      replicateMsg._Type = MessageType::ReplicateFileCommand;
-      replicateMsg._Filename = filename;
-      replicateMsg._NodeAddress = replicaAddr;
-      replicateMsg._Content = primaryID;
-
-      Message receiveMsg;
-      receiveMsg._Type = MessageType::ReceiveFileCommand;
-      receiveMsg._Filename = filename;
-      receiveMsg._NodeAddress = addr;
-      receiveMsg._Content = replicaID;
-
-      try {
-        Networking::Client clientPrimary(ip.c_str(), port);
-        clientPrimary.Send(Message::Serialize(replicateMsg).c_str());
-        (void)clientPrimary.Receive();
-        clientPrimary.Disconnect();
-        healthTracker_.recordSuccess(primaryID);
-        healthCache_.recordSuccess(primaryID);
-      } catch (const std::exception &e) {
-        Logger::getInstance().log(
-            LogLevel::ERROR,
-            "[MetadataManager] Failed to send replicate command to " +
-                primaryID + ": " + e.what());
-        healthCache_.recordFailure(primaryID);
-      }
-
-      try {
-        Networking::Client clientReplica(replicaIp.c_str(), replicaPort);
-        clientReplica.Send(Message::Serialize(receiveMsg).c_str());
-        (void)clientReplica.Receive();
-        clientReplica.Disconnect();
-        healthTracker_.recordSuccess(replicaID);
-        healthCache_.recordSuccess(replicaID);
-      } catch (const std::exception &e) {
-        Logger::getInstance().log(
-            LogLevel::ERROR,
-            "[MetadataManager] Failed to send receive command to " + replicaID +
-                ": " + e.what());
-        healthCache_.recordFailure(replicaID);
-      }
+    try {
+      Networking::Client clientReplica(replicaIp.c_str(), replicaPort);
+      clientReplica.Send(Message::Serialize(receiveMsg).c_str());
+      (void)clientReplica.Receive();
+      clientReplica.Disconnect();
+      healthTracker_.recordSuccess(replicaID);
+      healthCache_.recordSuccess(replicaID);
+    } catch (const std::exception &e) {
+      Logger::getInstance().log(
+          LogLevel::ERROR,
+          "[MetadataManager] Failed to send receive command to " + replicaID +
+              ": " + e.what());
+      healthCache_.recordFailure(replicaID);
     }
   }
 
@@ -616,12 +633,11 @@ int MetadataManager::writeFileData(const std::string &filename, int64_t offset,
     raftNode_->appendCommand("ROOT|" + rootCid);
   }
 
-  Logger::getInstance().log(
-      LogLevel::DEBUG,
-      "[MetadataManager] writeFileData for " + filename + ": " +
-          std::to_string(out_size_written) + " bytes 'written' at offset " +
-          std::to_string(offset) +
-          ". New potential size: " + std::to_string(current_size));
+  Logger::getInstance().log(LogLevel::DEBUG,
+                            "[MetadataManager] writeFileData for " + filename +
+                                ": " + std::to_string(out_size_written) +
+                                " bytes written at offset " +
+                                std::to_string(offset) + ".");
   return 0; // Success
 }
 
