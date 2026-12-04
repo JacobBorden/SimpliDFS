@@ -4,8 +4,10 @@
 #include "utilities/blockio.hpp"
 #include "utilities/message.h"
 #include "utilities/metrics.h"
+#include "utilities/networkexception.h"
 #include "utilities/server.h"
 #include "gtest/gtest.h"
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <fstream>
@@ -21,22 +23,34 @@ protected:
         Networking::Server server;
         std::thread th;
         std::vector<MessageType> received;
+        std::atomic<bool> stopping{false};
         DummyServer(int port, int expected,
-                    std::vector<std::string> writeReplies = {})
+                    std::vector<std::string> writeReplies = {},
+                    std::string readReply = {})
             : server(port) {
           server.startListening();
           th = std::thread([this, expected,
-                            replies = std::move(writeReplies)]() {
+                            replies = std::move(writeReplies),
+                            readReply = std::move(readReply)]() {
             size_t writeCount = 0;
             for (int i = 0; i < expected; i++) {
-              auto conn = server.Accept();
+              Networking::ClientConnection conn;
+              try {
+                conn = server.Accept();
+              } catch (const Networking::NetworkException &) {
+                if (stopping)
+                  return;
+                throw;
+              }
               auto raw = server.Receive(conn);
               std::string reply;
               if (!raw.empty()) {
                 Message msg =
                     Message::Deserialize(std::string(raw.begin(), raw.end()));
                 received.push_back(msg._Type);
-                if (msg._Type == MessageType::WriteFile &&
+                if (msg._Type == MessageType::ReadFile) {
+                  reply = readReply;
+                } else if (msg._Type == MessageType::WriteFile &&
                     !msg._Content.empty()) {
                   reply =
                       writeCount < replies.size()
@@ -56,6 +70,11 @@ protected:
         void stop() {
             if(th.joinable()) th.join();
             server.Shutdown();
+        }
+        void cancel() {
+          stopping = true;
+          server.Shutdown();
+          th.join();
         }
     };
 };
@@ -285,6 +304,45 @@ TEST_F(MetadataManagerTest, InvalidSecondaryEndpointsPreservePrimaryAck) {
   EXPECT_EQ(metadataManager.getNodeHealthState(nodes[0]), NodeState::ALIVE);
   EXPECT_EQ(metadataManager.getNodeHealthState(nodes[1]), NodeState::SUSPECT);
   EXPECT_EQ(metadataManager.getNodeHealthState(nodes[2]), NodeState::SUSPECT);
+}
+
+TEST_F(MetadataManagerTest, ReadFailoverSkipsInvalidReplicaEndpoints) {
+  const std::string filename = "read-failover.txt";
+  const std::string content = "acknowledged bytes";
+  const std::vector<std::string> nodes = {"Primary", "Replica1", "Replica2"};
+  metadataManager.registerNode(nodes[0], "127.0.0.1", 19021);
+  metadataManager.registerNode(nodes[1], "127.0.0.1", 19022);
+  metadataManager.registerNode(nodes[2], "127.0.0.1", 19023);
+  DummyServer primary(19021, 4), secondary1(19022, 2);
+  DummyServer secondary2(19023, 3, {}, content);
+  EXPECT_EQ(metadataManager.addFile(filename, nodes, 0644), 0);
+
+  uint64_t written = 0;
+  EXPECT_EQ(metadataManager.writeFileData(filename, 0, content, written), 0);
+  EXPECT_EQ(written, content.size());
+  primary.stop();
+  secondary1.stop();
+  metadataManager.registerNode(nodes[1], "127.0.0.1:bad-port", 19022);
+  EXPECT_EQ(metadataManager.getNodeHealthState(nodes[1]), NodeState::ALIVE);
+
+  std::string data;
+  uint64_t bytesRead = 0;
+  EXPECT_NO_THROW(EXPECT_EQ(metadataManager.readFileData(
+                                filename, 0, content.size(), data, bytesRead),
+                            0));
+  secondary2.cancel();
+  EXPECT_EQ(bytesRead, content.size());
+  EXPECT_EQ(data, content);
+  EXPECT_EQ(metadataManager.getNodeHealthState(nodes[1]), NodeState::SUSPECT);
+  EXPECT_EQ(secondary2.received,
+            (std::vector<MessageType>{MessageType::WriteFile,
+                                      MessageType::ReceiveFileCommand,
+                                      MessageType::ReadFile}));
+
+  metadataManager.registerNode(nodes[2], "127.0.0.1", 65536);
+  EXPECT_NO_THROW(EXPECT_EQ(metadataManager.readFileData(
+                                filename, 0, content.size(), data, bytesRead),
+                            EIO));
 }
 
 TEST_F(MetadataManagerTest, LoadNodeRegistrySkipsOutOfRangeTimestamps) {

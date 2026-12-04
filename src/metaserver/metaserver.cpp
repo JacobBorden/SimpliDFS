@@ -23,6 +23,7 @@
 #include <iomanip>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <sodium.h>
 #include <sstream>
 #include <string>
@@ -54,6 +55,22 @@ static bool verify_quote(const std::string &quote) {
         << static_cast<int>(digest[i]);
   }
   return hex.str() == expected;
+}
+
+static std::optional<std::pair<std::string, int>>
+parseReplicaEndpoint(const std::string &address) {
+  const auto separator = address.find(':');
+  if (separator == std::string::npos || separator == 0)
+    return std::nullopt;
+
+  const auto *end = address.data() + address.size();
+  int port = 0;
+  const auto [parsedEnd, error] =
+      std::from_chars(address.data() + separator + 1, end, port);
+  if (error != std::errc{} || parsedEnd != end || port <= 0 || port > 65535)
+    return std::nullopt;
+
+  return std::pair{address.substr(0, separator), port};
 }
 
 // --- MetadataManager Method Implementations ---
@@ -422,10 +439,12 @@ int MetadataManager::readFileData(const std::string &filename, int64_t offset,
   for (const auto &entry : nodeAddrs) {
     const std::string &nodeID = entry.first;
     const std::string &addr = entry.second;
-    std::string ip = addr.substr(0, addr.find(':'));
-    int port = std::stoi(addr.substr(addr.find(':') + 1));
-
     try {
+      const auto endpoint = parseReplicaEndpoint(addr);
+      if (!endpoint)
+        throw std::invalid_argument("invalid replica endpoint");
+      const auto &[ip, port] = *endpoint;
+
       Message readMsg;
       readMsg._Type = MessageType::ReadFile;
       readMsg._Filename = filename;
@@ -567,23 +586,15 @@ int MetadataManager::writeFileData(const std::string &filename, int64_t offset,
   for (size_t i = 1; i < nodeAddrs.size(); ++i) {
     const std::string &replicaID = nodeAddrs[i].first;
     const std::string &replicaAddr = nodeAddrs[i].second;
-    const auto replicaSeparator = replicaAddr.find(':');
-    const auto *portEnd = replicaAddr.data() + replicaAddr.size();
-    const auto *portBegin = replicaSeparator == std::string::npos
-                                ? portEnd
-                                : replicaAddr.data() + replicaSeparator + 1;
-    int replicaPort = 0;
-    const auto [parsedEnd, error] =
-        std::from_chars(portBegin, portEnd, replicaPort);
-    if (replicaSeparator == 0 || error != std::errc{} || parsedEnd != portEnd ||
-        replicaPort <= 0 || replicaPort > 65535) {
+    const auto endpoint = parseReplicaEndpoint(replicaAddr);
+    if (!endpoint) {
       Logger::getInstance().log(
           LogLevel::ERROR,
           "[MetadataManager] Invalid address for replica " + replicaID);
       healthCache_.recordFailure(replicaID);
       continue;
     }
-    const auto replicaIp = replicaAddr.substr(0, replicaSeparator);
+    const auto &[replicaIp, replicaPort] = *endpoint;
 
     Message replicateMsg;
     replicateMsg._Type = MessageType::ReplicateFileCommand;
