@@ -29,8 +29,7 @@ protected:
                     std::string readReply = {})
             : server(port) {
           server.startListening();
-          th = std::thread([this, expected,
-                            replies = std::move(writeReplies),
+          th = std::thread([this, expected, replies = std::move(writeReplies),
                             readReply = std::move(readReply)]() {
             size_t writeCount = 0;
             for (int i = 0; i < expected; i++) {
@@ -51,7 +50,7 @@ protected:
                 if (msg._Type == MessageType::ReadFile) {
                   reply = readReply;
                 } else if (msg._Type == MessageType::WriteFile &&
-                    !msg._Content.empty()) {
+                           !msg._Content.empty()) {
                   reply =
                       writeCount < replies.size()
                           ? replies[writeCount++]
