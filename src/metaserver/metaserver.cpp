@@ -450,8 +450,14 @@ int MetadataManager::readFileData(const std::string &filename, int64_t offset,
       readMsg._Filename = filename;
 
       Networking::Client client(ip.c_str(), port);
-      client.Send(Message::Serialize(readMsg).c_str());
+      if (client.Send(Message::Serialize(readMsg).c_str()) < 0)
+        throw std::runtime_error("could not send read request");
       std::vector<char> vec = client.Receive();
+      // Receive returns an empty vector for both a complete empty frame and a
+      // failed receive. The client closes its socket only for the latter.
+      if (!client.IsConnected())
+        throw std::runtime_error(
+            "node disconnected before completing read reply");
       client.Disconnect();
 
       full_data.assign(vec.begin(), vec.end());
