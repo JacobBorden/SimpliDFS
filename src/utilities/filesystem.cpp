@@ -11,6 +11,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm> // For std::copy, std::transform
+#include <cerrno>
 #include <cstddef>   // For std::byte
 #include <fstream>   // For file output
 #include <iterator>  // For std::back_inserter
@@ -136,11 +137,16 @@ bool FileSystem::writeFile(const std::string &_pFilename,
 }
 
 std::string FileSystem::readFile(const std::string &_pFilename) {
+  return readFileWithStatus(_pFilename).data;
+}
+
+FileSystem::ReadResult
+FileSystem::readFileWithStatus(const std::string &_pFilename) {
   std::unique_lock<std::mutex> lock(_Mutex);
   if (!_Files.count(_pFilename)) {
     Logger::getInstance().log(
         LogLevel::ERROR, "Attempted to read non-existent file: " + _pFilename);
-    return "";
+    return {ENOENT, {}};
   }
 
   try {
@@ -150,7 +156,7 @@ std::string FileSystem::readFile(const std::string &_pFilename) {
       // data.
       Logger::getInstance().log(LogLevel::INFO,
                                 "File read (empty, as created): " + _pFilename);
-      return "";
+      return {0, {}};
     }
 
     // 1. Retrieve metadata
@@ -224,13 +230,13 @@ std::string FileSystem::readFile(const std::string &_pFilename) {
                                   _pFilename + ", CID: " + cid);
 
     // 6. Convert decrypted data to string and return
-    return bytes_to_string(decryptedRawData);
+    return {0, bytes_to_string(decryptedRawData)};
 
   } catch (const std::exception &e) {
     Logger::getInstance().log(LogLevel::ERROR,
                               "FileSystem::readFile failed for " + _pFilename +
                                   ": " + e.what());
-    return ""; // Return empty string on error
+    return {EIO, {}};
   }
 }
 

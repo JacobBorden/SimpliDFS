@@ -39,6 +39,24 @@ TEST(NodeIOTests, WriteThenReadHelloWorld) {
   // Give the server a moment to start listening
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
+  auto checkReplica = [&](const std::string &status,
+                          const std::string &expected, uint32_t uid = 0) {
+    Networking::Client client("127.0.0.1", nodePort);
+    Message request;
+    request._Type = MessageType::ReadReplica;
+    request._Filename = filename;
+    request._Uid = uid;
+    ASSERT_GT(client.Send(Message::Serialize(request).c_str()), 0);
+    const auto first = client.Receive();
+    ASSERT_EQ(std::string(first.begin(), first.end()), status);
+    if (status == "OK") {
+      const auto payload = client.Receive();
+      EXPECT_TRUE(client.IsConnected());
+      EXPECT_EQ(std::string(payload.begin(), payload.end()), expected);
+    }
+  };
+
+  checkReplica("ENOENT", "");
   // --- Step 1: Create the file on the node ---
   {
     Networking::Client client("127.0.0.1", nodePort);
@@ -55,6 +73,7 @@ TEST(NodeIOTests, WriteThenReadHelloWorld) {
     ASSERT_FALSE(resp.empty()); // Expect some confirmation text
   }
 
+  checkReplica("OK", "");
   // --- Step 2: Write "Hello World" to the file ---
   {
     Networking::Client client("127.0.0.1", nodePort);
@@ -70,6 +89,8 @@ TEST(NodeIOTests, WriteThenReadHelloWorld) {
     ASSERT_FALSE(resp.empty());
   }
 
+  checkReplica("Access denied", "", 9999);
+  checkReplica("OK", fileContent);
   // --- Step 3: Read the file content back ---
   {
     Networking::Client client("127.0.0.1", nodePort);

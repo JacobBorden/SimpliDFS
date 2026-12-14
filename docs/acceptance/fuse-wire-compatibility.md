@@ -35,3 +35,25 @@ escaped-format control must exit 1 with an invalid message type for `escaped1`.
 The branch's prior mounted and full CTest results apply to the framing
 implementation revision linked above. This compatibility slice exercises
 the codec without starting services or mounting FUSE.
+
+## Metaserver replica reads
+
+The metaserver sends the appended `ReadReplica` request type to a storage
+node. Existing message numbers and the FUSE-facing request are unchanged.
+The first length-prefixed frame is a status. Only `OK` permits a second
+frame, which contains the entire file as raw bytes. A zero-length data
+frame is a successful empty read. The metaserver applies offset and length
+after receiving the file. File contents can equal any status or error text.
+
+A missing file (`ENOENT`), storage or integrity failure (`EIO`), denial
+(`Access denied`), unexpected status or incomplete frame causes a retry on
+the next replica. If all attempted replicas fail, the read returns `EIO`.
+Metadata lookup and empty replica list errors retain their existing codes.
+
+Only the previous node's exact `Unknown request type.` reply triggers a
+new connection using legacy `ReadFile`. The legacy reply has no status.
+The metaserver retries elsewhere on exactly `Error: File not found.` or
+`Access denied`, even if those are the intended bytes. Use updated nodes
+for unambiguous reads of these files and newly created empty files.
+Older clients and node-to-node copies still use raw `ReadFile` replies.
+This protocol does not certify replica freshness, sync or restart recovery.

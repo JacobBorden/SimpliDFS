@@ -13,70 +13,89 @@
 /**
  * @brief Defines the types of messages that can be exchanged within the SimpliDFS system.
  */
-enum class MessageType{
-    // Client to MetaServer, MetaServer to Node
-	CreateFile,             ///< Request to create a new file. _Filename required.
-	WriteFile,              ///< Request to write content to a file. _Filename and _Content required.
-	ReadFile,               ///< Request to read content from a file. _Filename required.
-    // MetaServer to Node (response may be simpler or part of a different mechanism)
-	FileCreated,            ///< Confirmation that a file has been created.
-	FileWritten,            ///< Confirmation that content has been written to a file.
-	FileRead,               ///< Contains the content of a read file. _Filename and _Content used.
-	FileRemoved,            ///< Confirmation that a file has been removed. (May be deprecated by DeleteFile)
-    // Node to MetaServer
-	RegisterNode,           ///< Request from a Node to register with the MetaServer. _Filename (as NodeID), _NodeAddress, _NodePort required.
-	Heartbeat,              ///< Heartbeat signal from a Node to MetaServer. _Filename (as NodeID) required.
-    // MetaServer to Node
-	ReplicateFileCommand,   ///< Command from MetaServer to a source Node to replicate a file to another Node. _Filename (file to replicate), _NodeAddress (target node's address:port), _Content (source node ID for logging/confirmation by target) required.
-	ReceiveFileCommand,     ///< Command from MetaServer to a destination Node to expect a file from another Node. _Filename (file to receive), _NodeAddress (source node's address:port), _Content (target node ID for logging/confirmation by source) required.
-    // Client to MetaServer, MetaServer to Node
-	DeleteFile,              ///< Request to delete a file. _Filename required.
+enum class MessageType {
+  // Client to MetaServer, MetaServer to Node
+  CreateFile, ///< Request to create a new file. _Filename required.
+  WriteFile,  ///< Request to write content to a file. _Filename and _Content
+              ///< required.
+  ReadFile,   ///< Request to read content from a file. _Filename required.
+  // MetaServer to Node (response may be simpler or part of a different
+  // mechanism)
+  FileCreated, ///< Confirmation that a file has been created.
+  FileWritten, ///< Confirmation that content has been written to a file.
+  FileRead,    ///< Contains the content of a read file. _Filename and _Content
+               ///< used.
+  FileRemoved, ///< Confirmation that a file has been removed. (May be
+               ///< deprecated by DeleteFile)
 
-    // New MessageTypes
-    GetAttr,
-    GetAttrResponse,
-    Readdir,
-    ReaddirResponse,
-    Access,
-    AccessResponse,
-    Open,
-    OpenResponse,
-    CreateFileResponse,
-    Read,
-    ReadResponse,
-    Write,
-    WriteResponse,
-    TruncateFile,
-    TruncateFileResponse,
-    Unlink,
-    UnlinkResponse,
-    Rename,
-    RenameResponse,
-    Utimens,
-    UtimensResponse,
+  // Node to MetaServer
+  RegisterNode, ///< Request from a Node to register with the MetaServer.
+                ///< _Filename (as NodeID), _NodeAddress, _NodePort required.
+  Heartbeat,    ///< Heartbeat signal from a Node to MetaServer. _Filename (as
+                ///< NodeID) required.
 
-    // Operations for Mkdir, Rmdir, StatFs
-    Mkdir,
-    MkdirResponse,
-    Rmdir,
-    RmdirResponse,
-    StatFs,
-    StatFsResponse,
+  // MetaServer to Node
+  ReplicateFileCommand, ///< Command from MetaServer to a source Node to
+                        ///< replicate a file to another Node. _Filename (file
+                        ///< to replicate), _NodeAddress (target node's
+                        ///< address:port), _Content (source node ID for
+                        ///< logging/confirmation by target) required.
+  ReceiveFileCommand,   ///< Command from MetaServer to a destination Node to
+                        ///< expect a file from another Node. _Filename (file to
+  ///< receive), _NodeAddress (source node's address:port),
+  ///< _Content (target node ID for logging/confirmation by
+  ///< source) required.
+  // Client to MetaServer, MetaServer to Node
+  DeleteFile, ///< Request to delete a file. _Filename required.
 
-    // For FUSE adapter to request node locations for a file from metaserver
-    GetFileNodeLocationsRequest,    // _Path will contain the file path
-    GetFileNodeLocationsResponse,   // _Data will contain comma-separated "ip:port" strings for nodes; _ErrorCode for status
+  // New MessageTypes
+  GetAttr,
+  GetAttrResponse,
+  Readdir,
+  ReaddirResponse,
+  Access,
+  AccessResponse,
+  Open,
+  OpenResponse,
+  CreateFileResponse,
+  Read,
+  ReadResponse,
+  Write,
+  WriteResponse,
+  TruncateFile,
+  TruncateFileResponse,
+  Unlink,
+  UnlinkResponse,
+  Rename,
+  RenameResponse,
+  Utimens,
+  UtimensResponse,
 
-    // Raft consensus messages used by the metadata server cluster
-    RaftRequestVote,
-    RaftRequestVoteResponse,
-    RaftAppendEntries,
-    RaftAppendEntriesResponse,
-    RaftInstallSnapshot,
-    RaftInstallSnapshotResponse,
-    RaftTrimLog,
-    /// Snapshot delta from edge node during hot-cache mode
-    SnapshotDelta
+  // Operations for Mkdir, Rmdir, StatFs
+  Mkdir,
+  MkdirResponse,
+  Rmdir,
+  RmdirResponse,
+  StatFs,
+  StatFsResponse,
+
+  // For FUSE adapter to request node locations for a file from metaserver
+  GetFileNodeLocationsRequest,  // _Path will contain the file path
+  GetFileNodeLocationsResponse, // _Data will contain comma-separated "ip:port"
+                                // strings for nodes; _ErrorCode for status
+
+  // Raft consensus messages used by the metadata server cluster
+  RaftRequestVote,
+  RaftRequestVoteResponse,
+  RaftAppendEntries,
+  RaftAppendEntriesResponse,
+  RaftInstallSnapshot,
+  RaftInstallSnapshotResponse,
+  RaftTrimLog,
+  /// Snapshot delta from edge node during hot-cache mode
+  SnapshotDelta,
+  /// Reply with one status frame, followed only on "OK" by a raw data frame.
+  ReadReplica
 };
 
 /**

@@ -395,8 +395,8 @@ public:
   /**
    * @brief Reads data from a file stored on the cluster.
    *
-   * The method currently returns placeholder data of the requested size but
-   * maintains correct metadata semantics (e.g., EOF handling).
+   * Tries registered replicas in order. Only a complete, successful reply
+   * supplies bytes (possibly empty at EOF). Returns EIO if all attempts fail.
    *
    * @param filename     Name of the file to read from.
    * @param offset       Starting byte offset.

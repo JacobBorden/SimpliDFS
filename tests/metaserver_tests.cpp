@@ -27,11 +27,13 @@ protected:
         DummyServer(int port, int expected,
                     std::vector<std::string> writeReplies = {},
                     std::string readReply = {},
-                    std::string incompleteReadFrame = {})
+                    std::string incompleteReadFrame = {},
+                    std::string readStatus = "OK")
             : server(port) {
           server.startListening();
           th = std::thread([this, expected, replies = std::move(writeReplies),
                             readReply = std::move(readReply),
+                            readStatus = std::move(readStatus),
                             incompleteReadFrame =
                                 std::move(incompleteReadFrame)]() {
             size_t writeCount = 0;
@@ -50,7 +52,12 @@ protected:
                 Message msg =
                     Message::Deserialize(std::string(raw.begin(), raw.end()));
                 received.push_back(msg._Type);
-                if (msg._Type == MessageType::ReadFile) {
+                if (msg._Type == MessageType::ReadReplica) {
+                  server.Send(readStatus, conn);
+                  if (readStatus != "OK") {
+                    server.DisconnectClient(conn);
+                    continue;
+                  }
                   if (!incompleteReadFrame.empty()) {
                     const auto length =
                         static_cast<int>(incompleteReadFrame.size());
@@ -60,6 +67,8 @@ protected:
                     server.DisconnectClient(conn);
                     continue;
                   }
+                  reply = readReply;
+                } else if (msg._Type == MessageType::ReadFile) {
                   reply = readReply;
                 } else if (msg._Type == MessageType::WriteFile &&
                            !msg._Content.empty()) {
@@ -348,7 +357,7 @@ TEST_F(MetadataManagerTest, ReadFailoverSkipsInvalidReplicaEndpoints) {
   EXPECT_EQ(secondary2.received,
             (std::vector<MessageType>{MessageType::WriteFile,
                                       MessageType::ReceiveFileCommand,
-                                      MessageType::ReadFile}));
+                                      MessageType::ReadReplica}));
 
   metadataManager.registerNode(nodes[2], "127.0.0.1", 65536);
   EXPECT_NO_THROW(EXPECT_EQ(metadataManager.readFileData(
@@ -388,6 +397,86 @@ TEST_F(MetadataManagerTest, ReadFailoverSkipsIncompleteReplies) {
   EXPECT_EQ(metadataManager.getNodeHealthState(nodes[0]), NodeState::SUSPECT);
   EXPECT_EQ(metadataManager.getNodeHealthState(nodes[1]), NodeState::SUSPECT);
   EXPECT_EQ(metadataManager.getNodeHealthState(nodes[2]), NodeState::ALIVE);
+}
+
+TEST_F(MetadataManagerTest, ReadRetriesMissingReplicasBeforeBinarySuccess) {
+  const std::string filename = "missing-replica.txt";
+  const std::string content("ack\0|%\nbytes", 12);
+  const std::vector<std::string> nodes = {"Primary", "Replica1", "Replica2"};
+  metadataManager.registerNode(nodes[0], "127.0.0.1", 19030);
+  metadataManager.registerNode(nodes[1], "127.0.0.1", 19031);
+  metadataManager.registerNode(nodes[2], "127.0.0.1", 19032);
+
+  DummyServer primary(19030, 5, {}, {}, {}, "ENOENT");
+  DummyServer legacy(19031, 4, {}, "Error: File not found.", {},
+                     "Unknown request type.");
+  DummyServer healthy(19032, 3, {}, content);
+  EXPECT_EQ(metadataManager.addFile(filename, nodes, 0644), 0);
+  uint64_t written = 0;
+  EXPECT_EQ(metadataManager.writeFileData(filename, 0, content, written), 0);
+  EXPECT_EQ(written, content.size());
+
+  std::string data;
+  uint64_t count = 0;
+  EXPECT_EQ(metadataManager.readFileData(filename, 0, 100, data, count), 0);
+  primary.cancel();
+  legacy.cancel();
+  healthy.cancel();
+  EXPECT_EQ(data, content);
+  EXPECT_EQ(count, written);
+  EXPECT_EQ(metadataManager.getNodeHealthState(nodes[0]), NodeState::SUSPECT);
+  EXPECT_EQ(metadataManager.getNodeHealthState(nodes[1]), NodeState::SUSPECT);
+  EXPECT_EQ(metadataManager.getNodeHealthState(nodes[2]), NodeState::ALIVE);
+}
+
+TEST_F(MetadataManagerTest, ReadPreservesLiteralErrorTextAndEof) {
+  const std::string filename = "literal.txt";
+  const std::string content = "Error: File not found.";
+  const std::vector<std::string> nodes = {"Primary", "Replica1", "Replica2"};
+  metadataManager.registerNode(nodes[0], "127.0.0.1", 19033);
+  metadataManager.registerNode(nodes[1], "127.0.0.1", 19034);
+  metadataManager.registerNode(nodes[2], "127.0.0.1", 19035);
+  DummyServer primary(19033, 6, {}, content);
+  DummyServer second(19034, 2), third(19035, 2);
+  EXPECT_EQ(metadataManager.addFile(filename, nodes, 0644), 0);
+  uint64_t written = 0;
+  EXPECT_EQ(metadataManager.writeFileData(filename, 0, content, written), 0);
+  EXPECT_EQ(written, content.size());
+
+  std::string data;
+  uint64_t count = 0;
+  EXPECT_EQ(metadataManager.readFileData(filename, 0, 100, data, count), 0);
+  EXPECT_EQ(data, content);
+  EXPECT_EQ(count, written);
+  EXPECT_EQ(metadataManager.readFileData(filename, written, 1, data, count), 0);
+  primary.cancel();
+  second.cancel();
+  third.cancel();
+  EXPECT_TRUE(data.empty());
+  EXPECT_EQ(count, 0u);
+}
+
+TEST_F(MetadataManagerTest, ReadFailsWhenEveryReplicaReportsAnError) {
+  const std::string filename = "lost.txt";
+  const std::vector<std::string> nodes = {"Primary", "Replica1", "Replica2"};
+  metadataManager.registerNode(nodes[0], "127.0.0.1", 19036);
+  metadataManager.registerNode(nodes[1], "127.0.0.1", 19037);
+  metadataManager.registerNode(nodes[2], "127.0.0.1", 19038);
+  DummyServer primary(19036, 2, {}, {}, {}, "ENOENT");
+  DummyServer second(19037, 2, {}, {}, {}, "EIO");
+  DummyServer third(19038, 3, {}, "Access denied", {}, "Unknown request type.");
+  EXPECT_EQ(metadataManager.addFile(filename, nodes, 0644), 0);
+
+  std::string data;
+  uint64_t count = 0;
+  EXPECT_EQ(metadataManager.readFileData(filename, 0, 100, data, count), EIO);
+  primary.cancel();
+  second.cancel();
+  third.cancel();
+  EXPECT_TRUE(data.empty());
+  EXPECT_EQ(count, 0u);
+  for (const auto &node : nodes)
+    EXPECT_EQ(metadataManager.getNodeHealthState(node), NodeState::SUSPECT);
 }
 
 TEST_F(MetadataManagerTest, ReadAcceptsCompleteEmptyReply) {
@@ -555,43 +644,8 @@ TEST_F(MetadataManagerTest, ReadFileDataReturnsWrittenContent) {
     metadataManager.registerNode(node2, "127.0.0.1", 17002);
     metadataManager.registerNode(node3, "127.0.0.1", 17003);
 
-    struct ReadServer {
-        Networking::Server server;
-        std::thread th;
-        std::string payload;
-        ReadServer(int port, const std::string& data, int expected)
-            : server(port), payload(data) {
-            server.startListening();
-            th = std::thread([this, expected]() {
-                for (int i = 0; i < expected; ++i) {
-                    auto c = server.Accept();
-                    auto raw = server.Receive(c);
-                    if (!raw.empty()) {
-                        Message m = Message::Deserialize(std::string(raw.begin(), raw.end()));
-                        if (m._Type == MessageType::ReadFile) {
-                            server.Send(payload.c_str(), c);
-                        } else if (m._Type == MessageType::WriteFile &&
-                                   !m._Content.empty()) {
-                          const auto reply =
-                              "File " + m._Filename + " written successfully.";
-                          server.Send(reply.c_str(), c);
-                        } else {
-                          server.Send("", c);
-                        }
-                    } else {
-                        server.Send("", c);
-                    }
-                    server.DisconnectClient(c);
-                }
-            });
-        }
-        void stop() {
-            if (th.joinable()) th.join();
-            server.Shutdown();
-        }
-    };
-
-    ReadServer s1(17001, "hello world", 5);
+    // Older nodes reject ReadReplica and serve the original raw ReadFile.
+    DummyServer s1(17001, 6, {}, "hello world", {}, "Unknown request type.");
     DummyServer s2(17002,2), s3(17003,2);
 
     std::vector<std::string> nodes = {node1, node2, node3};
@@ -607,7 +661,12 @@ TEST_F(MetadataManagerTest, ReadFileDataReturnsWrittenContent) {
     EXPECT_EQ(read, 5u);
     EXPECT_EQ(out, "hello");
 
-    s1.stop(); s2.stop(); s3.stop();
+    s1.cancel();
+    s2.cancel();
+    s3.cancel();
+    ASSERT_EQ(s1.received.size(), 6u);
+    EXPECT_EQ(s1.received[4], MessageType::ReadReplica);
+    EXPECT_EQ(s1.received[5], MessageType::ReadFile);
 }
 
 TEST_F(MetadataManagerTest, TruncateFileUpdatesSize) {

@@ -19,6 +19,7 @@
 #include "utilities/networkexception.h"
 #include "utilities/rbac.h"
 #include "utilities/server.h"
+#include <cerrno>
 #include <chrono> // Required for std::chrono
 #include <fstream>
 #include <iostream>
@@ -404,6 +405,18 @@ public:
                     .c_str(),
                 client);
           }
+        }
+        break;
+      }
+      case MessageType::ReadReplica: {
+        if (!allowed("read"))
+          break;
+        const auto result = fileSystem.readFileWithStatus(message._Filename);
+        if (result.error) {
+          server.Send(result.error == ENOENT ? "ENOENT" : "EIO", client);
+        } else {
+          server.Send("OK", client);
+          server.Send(result.data, client);
         }
         break;
       }
