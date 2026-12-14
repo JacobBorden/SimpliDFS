@@ -93,6 +93,7 @@ TEST_F(NetworkingTest, ClientInitializationAndConnection) {
     std::cout << "[TEST LOG " << getTestTimestamp() << " TID: " << std::this_thread::get_id() << "] MainThread (ClientInit): Client connected. Disconnecting." << std::endl;
     client.Disconnect();
     ASSERT_FALSE(client.IsConnected());
+    EXPECT_EQ(client.GetRemoteIPAddress(), "127.0.0.1");
     if (serverThread.joinable()) serverThread.join();
     std::cout << "[TEST LOG " << getTestTimestamp() << " TID: " << std::this_thread::get_id() << "] MainThread (ClientInit): Server thread joined. Shutting down server." << std::endl;
     server.Shutdown();

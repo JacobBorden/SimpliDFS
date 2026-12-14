@@ -26,7 +26,7 @@
 #include <optional>
 #include <sodium.h>
 #include <sstream>
-#include <string>
+#include <stdexcept>
 #include <string>     // Required for std::string, std::to_string
 #include <sys/stat.h> // For S_IFDIR, S_IFREG modes
 #include <thread>

@@ -103,6 +103,18 @@ bool Networking::Client::InitClientSocket()
 	return true;
 }
 
+namespace {
+int resolveClientAddress(PCSTR host, const char *port, const addrinfo &hints,
+                         std::shared_ptr<addrinfo> &result) {
+  addrinfo *addresses = nullptr;
+  const int error = getaddrinfo(host, port, &hints, &addresses);
+  if (error == 0) {
+    result.reset(addresses, freeaddrinfo);
+  }
+  return error;
+}
+} // namespace
+
 // Create a TCP socket
 bool Networking::Client::CreateClientTCPSocket(PCSTR _pHost, int _pPort)
 {
@@ -120,7 +132,8 @@ bool Networking::Client::CreateClientTCPSocket(PCSTR _pHost, int _pPort)
     hints.ai_protocol = IPPROTO_TCP;
 
     std::string portStr = std::to_string(_pPort);
-    int errorCode = getaddrinfo(_pHost, portStr.c_str(), &hints, &hostAddressInfo);
+    int errorCode =
+        resolveClientAddress(_pHost, portStr.c_str(), hints, hostAddressInfo);
 
     if(errorCode)
     {
@@ -157,9 +170,10 @@ bool Networking::Client::CreateClientUDPSocket(PCSTR _pHost, int _pPort)
 
 	// Get the address info for the specified host and port
 	std::string portStr = std::to_string(_pPort);
-	int errorCode = getaddrinfo(_pHost, portStr.c_str(),(const addrinfo*) &addressInfo,&hostAddressInfo );
+        int errorCode = resolveClientAddress(_pHost, portStr.c_str(),
+                                             addressInfo, hostAddressInfo);
 
-// If there was an error, throw an exception
+        // If there was an error, throw an exception
 	if(errorCode)
 	{
     #ifdef _WIN32
@@ -194,9 +208,10 @@ bool Networking::Client::CreateClientUDPSocket(PCSTR _pHost, int _pPort)
 bool Networking::Client::CreateClientSocket(PCSTR _pHost, int _pPort)
 {
 	std::string portStr = std::to_string(_pPort);
-	int errorCode = getaddrinfo(_pHost, portStr.c_str(),(const addrinfo*) &addressInfo,&hostAddressInfo );
+        int errorCode = resolveClientAddress(_pHost, portStr.c_str(),
+                                             addressInfo, hostAddressInfo);
 
-	if(errorCode)
+        if(errorCode)
 	{
     #ifdef _WIN32
 		WSACleanup();
@@ -695,9 +710,9 @@ std::string Networking::Client::GetHostName()
 std::string Networking::Client::GetServerHostName()
 {
 	// Get the address info of the server
-	addrinfo* serverAddressInfo = hostAddressInfo;
+        const auto *serverAddressInfo = hostAddressInfo.get();
 
-	// Get the hostname of the server
+        // Get the hostname of the server
 	char hostname[128];
 	if(getnameinfo(serverAddressInfo->ai_addr, serverAddressInfo->ai_addrlen, hostname, sizeof(hostname), NULL, 0, 0) == SOCKET_ERROR)
 	{
@@ -765,9 +780,9 @@ std::string Networking::Client::GetLocalIPAddress() {
 std::string Networking::Client::GetRemoteIPAddress()
 {
 	// Get the address info of the server
-	addrinfo* serverAddressInfo = hostAddressInfo;
+        const auto *serverAddressInfo = hostAddressInfo.get();
 
-	// Convert the remote IP address to a string
+        // Convert the remote IP address to a string
 	char remoteIP[128];
 	if(inet_ntop(AF_INET, &((sockaddr_in*)serverAddressInfo->ai_addr)->sin_addr, remoteIP, sizeof(remoteIP)) == NULL)
 	{
@@ -809,10 +824,11 @@ bool Networking::Client::connectWithRetry(PCSTR _pHost, int _pPortNumber, int st
             return true;
         } catch (const Networking::NetworkException& e) {
             Logger::getInstance().log(LogLevel::WARN, "Connection attempt " + std::to_string(attempt + 1) + " of " + std::to_string(Networking::kMaxRetries) + " failed: " + e.what());
-            
-            // Cleanup is mostly handled by CreateClientTCPSocket and ConnectClientSocket on error.
-            // Ensure socket is closed if it was created. connectionSocket might be invalid or closed already.
-            // freeaddrinfo(hostAddressInfo) is called by CreateClientTCPSocket on error if hostAddressInfo was populated.
+
+            // Cleanup is mostly handled by CreateClientTCPSocket and
+            // ConnectClientSocket on error. Ensure socket is closed if it was
+            // created. connectionSocket might be invalid or closed already. A
+            // new resolution replaces the previous address list through RAII.
             // WSACleanup() is also called by CreateClientTCPSocket on error.
 
             if (attempt < Networking::kMaxRetries - 1) {
