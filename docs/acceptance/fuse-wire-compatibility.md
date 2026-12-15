@@ -55,5 +55,22 @@ new connection using legacy `ReadFile`. The legacy reply has no status.
 The metaserver retries elsewhere on exactly `Error: File not found.` or
 `Access denied`, even if those are the intended bytes. Use updated nodes
 for unambiguous reads of these files and newly created empty files.
-Older clients and node-to-node copies still use raw `ReadFile` replies.
+Older clients can still use raw `ReadFile` replies.
 This protocol does not certify replica freshness, sync or restart recovery.
+
+## Replica pulls and healing
+
+A destination handling `ReceiveFileCommand` checks write access and
+forwards the caller's UID with `ReadReplica`. The background verifier uses
+the same pull path with the node's service UID. Both require a complete
+`OK` status and data frame before replacing an existing file. An empty
+frame replaces all previous bytes. A legacy peer without status support
+cannot supply a repair. Upgrade sources before relying on repair.
+
+A successful pull retains the `Receive command processed.` response.
+Local policy denial returns `Access denied`. Other failures, including an
+absent destination, return `EIO`. Healing continues to the next peer on
+failure. This preserves the existing requirement to create a destination
+before writing. The separate source push still uses offset writes. The
+metaserver does not require a successful pull to acknowledge a primary
+write. Neither command proves freshness, durable replication or recovery.

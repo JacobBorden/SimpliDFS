@@ -18,6 +18,7 @@
 #include "utilities/message.h"
 #include "utilities/networkexception.h"
 #include "utilities/rbac.h"
+#include "utilities/replica_read.h"
 #include "utilities/server.h"
 #include <cerrno>
 #include <chrono> // Required for std::chrono
@@ -48,6 +49,25 @@ private:
   std::string hotCacheSnapshotName;
   std::vector<std::string> hotCacheDeltas;
   bool lastHeartbeatSuccess{true};
+
+  // Both healing and requested copies must fail closed on legacy raw replies.
+  bool pullReplica(const std::string &filename, const std::string &address,
+                   uint32_t uid) {
+    const auto endpoint = simplidfs::parseReplicaEndpoint(address);
+    if (!endpoint)
+      return false;
+    try {
+      const auto &[ip, port] = *endpoint;
+      const auto data = simplidfs::readReplica(
+          ip, port, filename, simplidfs::ReadPolicy::RequireStatus, uid);
+      return fileSystem.writeFile(filename, data);
+    } catch (const std::exception &e) {
+      std::cerr << "[NODE " << nodeName << "] Replica copy from " << address
+                << " failed: " << e.what() << std::endl;
+      return false;
+    }
+  }
+
   void verifyLoop(const std::string &metaAddr, int metaPort,
                   int intervalSeconds) {
     while (true) {
@@ -67,6 +87,9 @@ private:
             if (!respVec.empty()) {
               Message resp = Message::Deserialize(
                   std::string(respVec.begin(), respVec.end()));
+              if (resp._Type != MessageType::GetFileNodeLocationsResponse ||
+                  resp._ErrorCode != 0)
+                continue;
               std::stringstream ss(resp._Data);
               std::string addr;
               while (std::getline(ss, addr, ',')) {
@@ -74,24 +97,10 @@ private:
                   continue;
                 if (addr == "127.0.0.1:" + std::to_string(server.GetPort()))
                   continue;
-                std::string ip = addr.substr(0, addr.find(':'));
-                int port = std::stoi(addr.substr(addr.find(':') + 1));
-                try {
-                  Networking::Client sc(ip.c_str(), port);
-                  Message rm;
-                  rm._Type = MessageType::ReadFile;
-                  rm._Filename = f;
-                  sc.Send(Message::Serialize(rm).c_str());
-                  std::vector<char> fileVec = sc.Receive();
-                  sc.Disconnect();
-                  if (!fileVec.empty()) {
-                    std::string data(fileVec.begin(), fileVec.end());
-                    fileSystem.writeFile(f, data);
-                    std::cout << "[NODE " << nodeName << "] Healed " << f
-                              << " from " << addr << std::endl;
-                    break;
-                  }
-                } catch (...) {
+                if (pullReplica(f, addr, req._Uid)) {
+                  std::cout << "[NODE " << nodeName << "] Healed " << f
+                            << " from " << addr << std::endl;
+                  break;
                 }
               }
             }
@@ -471,34 +480,11 @@ public:
         break;
       }
       case MessageType::ReceiveFileCommand: {
-        std::string filenameToReceive = message._Filename;
-        std::string sourceNodeAddress = message._NodeAddress;
-        std::string targetNodeForConfirmation =
-            message
-                ._Content; // Original target node ID for logging/confirmation
-        std::cout << "[NODE " << nodeName << "] Receiving " << filenameToReceive
-                  << " from " << sourceNodeAddress << std::endl;
-        std::string ip =
-            sourceNodeAddress.substr(0, sourceNodeAddress.find(':'));
-        int port = std::stoi(
-            sourceNodeAddress.substr(sourceNodeAddress.find(':') + 1));
-        try {
-          Networking::Client sc(ip.c_str(), port);
-          Message r;
-          r._Type = MessageType::ReadFile;
-          r._Filename = filenameToReceive;
-          sc.Send(Message::Serialize(r).c_str());
-          std::vector<char> vec = sc.Receive();
-          sc.Disconnect();
-          if (!vec.empty()) {
-            std::string d(vec.begin(), vec.end());
-            fileSystem.writeFile(filenameToReceive, d);
-          }
-        } catch (...) {
-          std::cerr << "[NODE " << nodeName << "] Failed to receive file from "
-                    << sourceNodeAddress << std::endl;
-        }
-        server.Send("Receive command processed.", client);
+        if (!allowed("write"))
+          break;
+        const bool copied =
+            pullReplica(message._Filename, message._NodeAddress, message._Uid);
+        server.Send(copied ? "Receive command processed." : "EIO", client);
         break;
       }
       case MessageType::DeleteFile: {

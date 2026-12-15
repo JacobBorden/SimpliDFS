@@ -14,16 +14,15 @@
 #include "utilities/metrics.h"
 #include "utilities/networkexception.h"
 #include "utilities/raft.h"
+#include "utilities/replica_read.h"
 #include "utilities/server.h"
 #include <algorithm> // For std::min, std::remove
 #include <cerrno>    // For ENOENT, EACCES etc.
-#include <charconv>
 #include <chrono>
 #include <fcntl.h> // For open flags like O_RDONLY, O_WRONLY
 #include <iomanip>
 #include <iostream>
 #include <mutex>
-#include <optional>
 #include <sodium.h>
 #include <sstream>
 #include <stdexcept>
@@ -55,22 +54,6 @@ static bool verify_quote(const std::string &quote) {
         << static_cast<int>(digest[i]);
   }
   return hex.str() == expected;
-}
-
-static std::optional<std::pair<std::string, int>>
-parseReplicaEndpoint(const std::string &address) {
-  const auto separator = address.find(':');
-  if (separator == std::string::npos || separator == 0)
-    return std::nullopt;
-
-  const auto *end = address.data() + address.size();
-  int port = 0;
-  const auto [parsedEnd, error] =
-      std::from_chars(address.data() + separator + 1, end, port);
-  if (error != std::errc{} || parsedEnd != end || port <= 0 || port > 65535)
-    return std::nullopt;
-
-  return std::pair{address.substr(0, separator), port};
 }
 
 // --- MetadataManager Method Implementations ---
@@ -403,44 +386,6 @@ int MetadataManager::openFile(const std::string &filename, uint32_t flags) {
   return 0;
 }
 
-static std::string receiveReadFrame(Networking::Client &client) {
-  const auto bytes = client.Receive();
-  // A complete zero-length frame leaves the connection open. A partial
-  // header or payload also returns no bytes, but closes the connection.
-  if (!client.IsConnected())
-    throw std::runtime_error("node disconnected before completing read reply");
-  return {bytes.begin(), bytes.end()};
-}
-
-static std::string readReplica(const std::string &ip, int port,
-                               const std::string &filename) {
-  Message request;
-  request._Filename = filename;
-  request._Type = MessageType::ReadReplica;
-  {
-    Networking::Client client(ip.c_str(), port);
-    if (client.Send(Message::Serialize(request).c_str()) < 0)
-      throw std::runtime_error("could not send replica read request");
-    const auto status = receiveReadFrame(client);
-    if (status == "OK")
-      return receiveReadFrame(client);
-    if (status != "Unknown request type.")
-      throw std::runtime_error(
-          "replica read failed or returned invalid status");
-  }
-
-  // Only an explicit unsupported-operation response permits a legacy retry.
-  // A legacy peer cannot distinguish these two errors from identical bytes.
-  request._Type = MessageType::ReadFile;
-  Networking::Client legacy(ip.c_str(), port);
-  if (legacy.Send(Message::Serialize(request).c_str()) < 0)
-    throw std::runtime_error("could not send legacy read request");
-  auto data = receiveReadFrame(legacy);
-  if (data == "Error: File not found." || data == "Access denied")
-    throw std::runtime_error("ambiguous legacy read reply");
-  return data;
-}
-
 int MetadataManager::readFileData(const std::string &filename, int64_t offset,
                                   uint64_t size_to_read, std::string &out_data,
                                   uint64_t &out_size_read) {
@@ -478,12 +423,13 @@ int MetadataManager::readFileData(const std::string &filename, int64_t offset,
     const std::string &nodeID = entry.first;
     const std::string &addr = entry.second;
     try {
-      const auto endpoint = parseReplicaEndpoint(addr);
+      const auto endpoint = simplidfs::parseReplicaEndpoint(addr);
       if (!endpoint)
         throw std::invalid_argument("invalid replica endpoint");
       const auto &[ip, port] = *endpoint;
 
-      full_data = readReplica(ip, port, filename);
+      full_data = simplidfs::readReplica(ip, port, filename,
+                                         simplidfs::ReadPolicy::AllowLegacy);
       healthTracker_.recordSuccess(nodeID);
       healthCache_.recordSuccess(nodeID);
       fetched = true;
@@ -615,7 +561,7 @@ int MetadataManager::writeFileData(const std::string &filename, int64_t offset,
   for (size_t i = 1; i < nodeAddrs.size(); ++i) {
     const std::string &replicaID = nodeAddrs[i].first;
     const std::string &replicaAddr = nodeAddrs[i].second;
-    const auto endpoint = parseReplicaEndpoint(replicaAddr);
+    const auto endpoint = simplidfs::parseReplicaEndpoint(replicaAddr);
     if (!endpoint) {
       Logger::getInstance().log(
           LogLevel::ERROR,

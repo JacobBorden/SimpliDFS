@@ -100,38 +100,41 @@ bool FileSystem::writeFile(const std::string &_pFilename,
     std::vector<std::byte> compressedData =
         localBlockIO.compress_data(encryptedData);
 
-    // 6. Store compressed data
-    _Files[_pFilename] = compressedData;
+    // Stage the metadata before replacing either half of an existing file.
+    // Even a failed replica write must leave the previous ciphertext readable.
+    auto previous = _FileXattrs.find(_pFilename);
+    decltype(_FileXattrs)::mapped_type attrs;
+    if (previous != _FileXattrs.end())
+      attrs = previous->second;
+    attrs["user.cid"] = cid;
+    attrs["user.nonce"] = std::string(nonce.begin(), nonce.end());
+    attrs["user.original_size"] = std::to_string(rawData.size());
+    attrs["user.encrypted_size"] = std::to_string(encryptedData.size());
 
-    // 7. Store metadata
-    setXattr(_pFilename, "user.cid", cid);
-    // Convert nonce to a string for storage (e.g., hex or base64, here simple
-    // char conversion)
-    std::string nonce_str;
-    nonce_str.reserve(nonce.size());
-    for (unsigned char uc : nonce) {
-      nonce_str.push_back(static_cast<char>(uc));
-    } // Simple byte to char
-    setXattr(_pFilename, "user.nonce", nonce_str);
-    setXattr(_pFilename, "user.original_size", std::to_string(rawData.size()));
-    setXattr(_pFilename, "user.encrypted_size",
-             std::to_string(encryptedData.size()));
-
-    Logger::getInstance().log(LogLevel::INFO,
-                              "File written with encryption/compression: " +
-                                  _pFilename + ", CID: " + cid);
-    AuditLog::getInstance().recordWrite(_pFilename);
-    updateStorageMetric();
+    auto &stored = _Files.at(_pFilename);
+    auto [entry, inserted] = _FileXattrs.try_emplace(_pFilename);
+    stored.swap(compressedData);
+    entry->second.swap(attrs);
+    try {
+      Logger::getInstance().log(LogLevel::INFO,
+                                "File written with encryption/compression: " +
+                                    _pFilename + ", CID: " + cid);
+      AuditLog::getInstance().recordWrite(_pFilename);
+      updateStorageMetric();
+    } catch (...) {
+      stored.swap(compressedData);
+      if (inserted)
+        _FileXattrs.erase(entry);
+      else
+        entry->second.swap(attrs);
+      throw;
+    }
     return true;
 
   } catch (const std::exception &e) {
     Logger::getInstance().log(LogLevel::ERROR,
                               "FileSystem::writeFile failed for " + _pFilename +
                                   ": " + e.what());
-    // Potentially revert changes or mark file as corrupted if partial write
-    // occurred. For now, just return false. If _Files[_pFilename] was updated,
-    // it might hold partial data. A robust implementation might remove
-    // _Files[_pFilename] or store its old value.
     return false;
   }
 }
