@@ -395,8 +395,9 @@ public:
   /**
    * @brief Reads data from a file stored on the cluster.
    *
-   * Tries registered replicas in order. Only a complete, successful reply
-   * supplies bytes (possibly empty at EOF). Returns EIO if all attempts fail.
+   * Serialized with writes to this pathname. Verify the whole file against
+   * its size and CID before slicing, including at EOF. Hashless snapshots
+   * allow only a size-matched primary. Returns EIO if all attempts fail.
    *
    * @param filename     Name of the file to read from.
    * @param offset       Starting byte offset.
@@ -412,9 +413,11 @@ public:
    * @brief Writes to the primary and attempts secondary replication.
    *
    * Writes to the same pathname are serialized in this manager. A nonempty
-   * write updates size and hash only after the primary confirms it. Secondary
-   * replication remains best effort. An empty write to an existing file is a
-   * no-op. A lost reply can leave the result on disk ambiguous.
+   * write updates size and whole-file CID only after primary confirmation.
+   * Partial writes preserving existing bytes require a readable, matching
+   * primary. Files beyond the 32-bit replica frame limit return EFBIG.
+   * Secondary replication remains best effort. An empty write to an existing
+   * file is a no-op. A lost reply can leave the result on disk ambiguous.
    *
    * @param filename        Name of the file to modify.
    * @param offset          Byte offset within the file where the write begins.
@@ -429,7 +432,9 @@ public:
   /**
    * @brief Truncate or extend a file to the specified size.
    *
-   * Updates internal metadata to reflect the new file size.
+   * Extending a nonempty file requires a verified read of the old prefix.
+   * The metaserver hashes logical zero padding without writing it to nodes.
+   * A concurrent change to size or CID during extension returns EIO.
    *
    * @param filename Name of the file to modify.
    * @param size     Desired size in bytes.

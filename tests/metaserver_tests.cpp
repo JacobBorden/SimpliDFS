@@ -28,12 +28,14 @@ protected:
                     std::vector<std::string> writeReplies = {},
                     std::string readReply = {},
                     std::string incompleteReadFrame = {},
-                    std::string readStatus = "OK")
+                    std::string readStatus = "OK",
+                    std::string copyReply = "Receive command processed.")
             : server(port) {
           server.startListening();
           th = std::thread([this, expected, replies = std::move(writeReplies),
                             readReply = std::move(readReply),
                             readStatus = std::move(readStatus),
+                            copyReply = std::move(copyReply),
                             incompleteReadFrame =
                                 std::move(incompleteReadFrame)]() {
             size_t writeCount = 0;
@@ -68,6 +70,10 @@ protected:
                     continue;
                   }
                   reply = readReply;
+                } else if (msg._Type == MessageType::ReceiveFileCommand) {
+                  reply = copyReply;
+                } else if (msg._Type == MessageType::ReplicateFileCommand) {
+                  reply = "Replication command processed.";
                 } else if (msg._Type == MessageType::ReadFile) {
                   reply = readReply;
                 } else if (msg._Type == MessageType::WriteFile &&
@@ -258,10 +264,11 @@ TEST_F(MetadataManagerTest, PrimaryWriteFailurePreservesSizeAndHash) {
   metadataManager.registerNode(nodes[0], "127.0.0.1", 19001);
   metadataManager.registerNode(nodes[1], "127.0.0.1", 19002);
   metadataManager.registerNode(nodes[2], "127.0.0.1", 19003);
-  DummyServer primary(19001, 8,
+  DummyServer primary(19001, 12,
                       {"File primary-write.txt written successfully.",
                        "Access denied", "Error: Unable to write file.", "",
-                       "unexpected reply"});
+                       "unexpected reply"},
+                      "old");
   DummyServer secondary1(19002, 2), secondary2(19003, 2);
 
   EXPECT_EQ(metadataManager.addFile(filename, nodes, 0644), 0);
@@ -286,7 +293,7 @@ TEST_F(MetadataManagerTest, PrimaryWriteFailurePreservesSizeAndHash) {
     EXPECT_EQ(size, 3u);
     EXPECT_EQ(metadataManager.getFileHash(filename), hash);
   }
-  primary.stop();
+  primary.cancel();
   secondary1.stop();
   secondary2.stop();
   EXPECT_EQ(secondary1.received.back(), MessageType::ReceiveFileCommand);
@@ -363,6 +370,164 @@ TEST_F(MetadataManagerTest, ReadFailoverSkipsInvalidReplicaEndpoints) {
   EXPECT_NO_THROW(EXPECT_EQ(metadataManager.readFileData(
                                 filename, 0, content.size(), data, bytesRead),
                             EIO));
+}
+
+TEST_F(MetadataManagerTest, ReadSkipsStaleReplicasBeforeSlicing) {
+  const std::string content("ack\0|%\nbytes\xff", 13);
+  const std::vector<std::string> nodes = {"Primary", "Stale", "Current"};
+  for (const auto &stale :
+       std::vector<std::string>{"", content.substr(0, 5),
+                                content.substr(0, 12) + "!", content + "!"}) {
+    SCOPED_TRACE(stale.size());
+    MetadataManager manager;
+    for (int i = 0; i < 3; ++i)
+      manager.registerNode(nodes[i], "127.0.0.1", 19040 + i);
+    DummyServer primary(19040, 6, {}, {}, {}, "EIO");
+    DummyServer old(19041, 4, {}, stale);
+    DummyServer current(19042, 4, {}, content);
+    EXPECT_EQ(manager.addFile("binary", nodes, 0644), 0);
+    uint64_t count = 0;
+    EXPECT_EQ(manager.writeFileData("binary", 0, content, count), 0);
+    EXPECT_EQ(count, content.size());
+
+    std::string data;
+    EXPECT_EQ(manager.readFileData("binary", 1, 4, data, count), 0);
+    EXPECT_EQ(data, content.substr(1, 4));
+    EXPECT_EQ(count, 4u);
+    EXPECT_EQ(manager.getNodeHealthState("Stale"), NodeState::SUSPECT);
+    EXPECT_EQ(manager.readFileData("binary", 0, 99, data, count), 0);
+    primary.cancel();
+    old.cancel();
+    current.cancel();
+    EXPECT_EQ(data, content);
+    EXPECT_EQ(count, content.size());
+    EXPECT_EQ(current.received.size(), 4u);
+  }
+}
+
+TEST_F(MetadataManagerTest, CopyErrorsAndStaleReadsDoNotConfirmReplicas) {
+  const std::vector<std::string> nodes = {"Primary", "Failed", "Unknown"};
+  for (int i = 0; i < 3; ++i)
+    metadataManager.registerNode(nodes[i], "127.0.0.1", 19043 + i);
+  DummyServer primary(19043, 5, {}, "old");
+  DummyServer failed(19044, 3, {}, "bad", {}, "OK", "EIO");
+  DummyServer unknown(19045, 3, {}, "", {}, "OK", "unexpected");
+  EXPECT_EQ(metadataManager.addFile("lost", nodes, 0644), 0);
+  uint64_t count = 0;
+  EXPECT_EQ(metadataManager.writeFileData("lost", 0, "new", count), 0);
+  EXPECT_EQ(count, 3u);
+  EXPECT_EQ(metadataManager.getNodeHealthState("Failed"), NodeState::SUSPECT);
+  EXPECT_EQ(metadataManager.getNodeHealthState("Unknown"), NodeState::SUSPECT);
+  std::string data = "prior";
+  EXPECT_EQ(metadataManager.readFileData("lost", 0, 3, data, count), EIO);
+  primary.cancel();
+  failed.cancel();
+  unknown.cancel();
+  EXPECT_EQ(count, 0u);
+  EXPECT_TRUE(data.empty());
+}
+
+TEST_F(MetadataManagerTest, PartialWriteVerifiesUntouchedBytesOnFailover) {
+  const std::vector<std::string> nodes = {"Primary", "Stale", "Current"};
+  for (int i = 0; i < 3; ++i)
+    metadataManager.registerNode(nodes[i], "127.0.0.1", 19046 + i);
+  DummyServer primary(19046, 9, {}, "abcde");
+  DummyServer old(19047, 4, {}, "xBCde");
+  DummyServer current(19048, 4, {}, "aBCde");
+  EXPECT_EQ(metadataManager.addFile("partial", nodes, 0644), 0);
+  uint64_t count = 0;
+  EXPECT_EQ(metadataManager.writeFileData("partial", 0, "abcde", count), 0);
+  EXPECT_EQ(metadataManager.writeFileData("partial", 1, "BC", count), 0);
+  EXPECT_EQ(count, 2u);
+  std::string data;
+  EXPECT_EQ(metadataManager.readFileData("partial", 0, 5, data, count), 0);
+  primary.cancel();
+  old.cancel();
+  current.cancel();
+  EXPECT_EQ(data, "aBCde");
+  EXPECT_EQ(count, 5u);
+  EXPECT_EQ(metadataManager.getNodeHealthState("Primary"), NodeState::SUSPECT);
+  EXPECT_EQ(metadataManager.getNodeHealthState("Stale"), NodeState::SUSPECT);
+}
+
+TEST_F(MetadataManagerTest, RejectsStalePrimaryBeforePartialWrite) {
+  const std::vector<std::string> nodes = {"Primary", "Second", "Third"};
+  for (int i = 0; i < 3; ++i)
+    metadataManager.registerNode(nodes[i], "127.0.0.1", 19049 + i);
+  DummyServer primary(19049, 9, {}, "BAD");
+  DummyServer second(19050, 3), third(19051, 3);
+  EXPECT_EQ(metadataManager.addFile("unchanged", nodes, 0644), 0);
+  uint64_t count = 0;
+  EXPECT_EQ(metadataManager.writeFileData("unchanged", 0, "abc", count), 0);
+  const auto cid = metadataManager.getFileHash("unchanged");
+  EXPECT_EQ(metadataManager.writeFileData("unchanged", 1, "z", count), EIO);
+  EXPECT_EQ(count, 0u);
+  EXPECT_EQ(metadataManager.writeFileData(
+                "unchanged", std::numeric_limits<uint32_t>::max(), "z", count),
+            EFBIG);
+  EXPECT_EQ(count, 0u);
+  EXPECT_EQ(metadataManager.getFileHash("unchanged"), cid);
+  primary.cancel();
+  second.cancel();
+  third.cancel();
+  ASSERT_EQ(primary.received.size(), 5u);
+  EXPECT_EQ(primary.received.back(), MessageType::ReadReplica);
+}
+
+TEST_F(MetadataManagerTest, PreallocatedHoleMatchesWholeFileCid) {
+  const std::vector<std::string> nodes = {"Primary", "Stale", "Current"};
+  for (int i = 0; i < 3; ++i)
+    metadataManager.registerNode(nodes[i], "127.0.0.1", 19052 + i);
+  DummyServer primary(19052, 12, {}, "abc");
+  DummyServer old(19053, 5, {}, "abc");
+  std::string stored = "abc";
+  stored.resize(4101, '\0');
+  stored += "z";
+  DummyServer current(19054, 5, {}, stored);
+  EXPECT_EQ(metadataManager.addFile("sparse", nodes, 0644), 0);
+  uint64_t count = 0;
+  EXPECT_EQ(metadataManager.writeFileData("sparse", 0, "abc", count), 0);
+  EXPECT_EQ(metadataManager.truncateFile("sparse", 4110), 0);
+  std::string data;
+  EXPECT_EQ(metadataManager.readFileData("sparse", 4100, 10, data, count), 0);
+  EXPECT_EQ(data, std::string(10, '\0'));
+  EXPECT_EQ(metadataManager.writeFileData("sparse", 4101, "z", count), 0);
+  EXPECT_EQ(count, 1u);
+  EXPECT_EQ(metadataManager.readFileData("sparse", 0, 5000, data, count), 0);
+  primary.cancel();
+  old.cancel();
+  current.cancel();
+  stored.resize(4110, '\0');
+  EXPECT_EQ(data, stored);
+  EXPECT_EQ(count, stored.size());
+  BlockIO bio;
+  bio.ingest(reinterpret_cast<const std::byte *>(stored.data()), stored.size());
+  EXPECT_EQ(metadataManager.getFileHash("sparse"), bio.finalize_hashed().cid);
+}
+
+TEST_F(MetadataManagerTest, HashlessSnapshotCannotVerifySecondary) {
+  const std::string files = "hashless-files.txt",
+                    registry = "hashless-nodes.txt";
+  std::ofstream(files) << "legacy|420|3|Primary,Second\n";
+  std::ofstream(registry) << "Primary|127.0.0.1:19055|1|1|1\n"
+                          << "Second|127.0.0.1:19056|1|1|1\n";
+  metadataManager.loadMetadata(files, registry);
+  std::remove(files.c_str());
+  std::remove(registry.c_str());
+  DummyServer primary(19055, 1, {}, "ab");
+  DummyServer second(19056, 1, {}, "xyz");
+  std::string data;
+  uint64_t count = 99;
+  EXPECT_EQ(metadataManager.readFileData("legacy", 0, 3, data, count), EIO);
+  primary.cancel();
+  second.cancel();
+  EXPECT_TRUE(second.received.empty());
+  EXPECT_TRUE(data.empty());
+  EXPECT_EQ(count, 0u);
+  DummyServer matching(19055, 1, {}, "abc");
+  EXPECT_EQ(metadataManager.readFileData("legacy", 0, 3, data, count), 0);
+  matching.cancel();
+  EXPECT_EQ(data, "abc");
 }
 
 TEST_F(MetadataManagerTest, ReadFailoverSkipsIncompleteReplies) {

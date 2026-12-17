@@ -6,6 +6,7 @@
 #include "blake3.h"
 #include "utilities/blockio.hpp"
 #include "utilities/chunk_store.hpp"
+#include "utilities/cid_utils.hpp"
 #include "utilities/client.h"
 #include "utilities/filesystem.h" // For FileSystem, though not directly used by MM itself for FUSE ops
 #include "utilities/logger.h" // Include the Logger header
@@ -22,11 +23,13 @@
 #include <fcntl.h> // For open flags like O_RDONLY, O_WRONLY
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <sodium.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>     // Required for std::string, std::to_string
+#include <string_view>
 #include <sys/stat.h> // For S_IFDIR, S_IFREG modes
 #include <thread>
 #include <unordered_map>
@@ -386,19 +389,74 @@ int MetadataManager::openFile(const std::string &filename, uint32_t flags) {
   return 0;
 }
 
+// Match BlockIO's BLAKE3 CID without buffering a second copy of the file.
+// Offset writes retain the untouched prefix and suffix and zero-fill holes.
+static std::string fileCid(std::string_view original, size_t logicalSize,
+                           size_t offset = 0, std::string_view patch = {}) {
+  blake3_hasher hasher;
+  blake3_hasher_init(&hasher);
+  const auto ingest = [&](std::string_view part) {
+    if (!part.empty())
+      blake3_hasher_update(&hasher, part.data(), part.size());
+  };
+  const auto pad = [&](size_t count) {
+    static constexpr char zeros[4096] = {};
+    while (count > 0) {
+      const auto length = std::min(count, sizeof(zeros));
+      ingest({zeros, length});
+      count -= length;
+    }
+  };
+  ingest(original.substr(0, offset));
+  if (offset > original.size())
+    pad(offset - original.size());
+  ingest(patch);
+  const size_t end = offset + patch.size();
+  if (end < original.size())
+    ingest(original.substr(end));
+  // FUSE preallocation can extend the logical size before the last block
+  // reaches storage. Include those trailing zeros in the acknowledged CID.
+  const size_t stored = std::max(end, original.size());
+  if (logicalSize > stored)
+    pad(logicalSize - stored);
+  sgns::utils::DigestArray digest{};
+  blake3_hasher_finalize(&hasher, digest.data(), digest.size());
+  return sgns::utils::digest_to_cid(digest);
+}
+
+static bool matchesFile(std::string_view bytes, uint64_t size,
+                        const std::string &cid) {
+  if (cid.empty())
+    return bytes.size() == size;
+  return bytes.size() <= size && size <= std::numeric_limits<uint32_t>::max() &&
+         fileCid(bytes, size) == cid;
+}
+
 int MetadataManager::readFileData(const std::string &filename, int64_t offset,
                                   uint64_t size_to_read, std::string &out_data,
                                   uint64_t &out_size_read) {
+  out_data.clear();
+  out_size_read = 0;
   if (!waitForFileMetadata(filename)) {
     return ENOENT;
   }
 
   std::vector<std::pair<std::string, std::string>> nodeAddrs;
+  const auto fileLock = getFileWriteLock(filename);
+  std::lock_guard<std::mutex> fileGuard(*fileLock);
   uint64_t current_file_size = 0;
+  std::string expectedCid;
   {
     std::lock_guard<std::mutex> lock(metadataMutex);
-    auto nodes = fileMetadata[filename];
+    const auto file = fileMetadata.find(filename);
+    if (file == fileMetadata.end())
+      return ENOENT;
+    const auto &nodes = file->second;
+    expectedCid = fileHashes.at(filename);
     for (const auto &n : nodes) {
+      // Hashless legacy metadata cannot establish a secondary's freshness.
+      if (expectedCid.empty() && n != nodes.front())
+        break;
       auto it = registeredNodes.find(n);
       if (it != registeredNodes.end()) {
         nodeAddrs.emplace_back(n, it->second.nodeAddress);
@@ -430,6 +488,8 @@ int MetadataManager::readFileData(const std::string &filename, int64_t offset,
 
       full_data = simplidfs::readReplica(ip, port, filename,
                                          simplidfs::ReadPolicy::AllowLegacy);
+      if (!matchesFile(full_data, current_file_size, expectedCid))
+        throw std::runtime_error("replica differs from acknowledged file");
       healthTracker_.recordSuccess(nodeID);
       healthCache_.recordSuccess(nodeID);
       fetched = true;
@@ -451,7 +511,7 @@ int MetadataManager::readFileData(const std::string &filename, int64_t offset,
     offset = 0;
   uint64_t u_offset = static_cast<uint64_t>(offset);
 
-  if (u_offset >= full_data.size()) {
+  if (u_offset >= current_file_size) {
     out_data.clear();
     out_size_read = 0;
     Logger::getInstance().log(LogLevel::DEBUG,
@@ -460,9 +520,12 @@ int MetadataManager::readFileData(const std::string &filename, int64_t offset,
     return 0;
   }
 
-  uint64_t available_len = full_data.size() - u_offset;
+  uint64_t available_len = current_file_size - u_offset;
   out_size_read = std::min(size_to_read, available_len);
-  out_data.assign(full_data.data() + u_offset, out_size_read);
+  // A missing zero tail is usable only after verification of the entire CID.
+  if (u_offset < full_data.size())
+    out_data.assign(full_data, u_offset, out_size_read);
+  out_data.resize(out_size_read, '\0');
 
   Logger::getInstance().log(LogLevel::DEBUG,
                             "[MetadataManager] readFileData for " + filename +
@@ -482,6 +545,8 @@ int MetadataManager::writeFileData(const std::string &filename, int64_t offset,
   auto file_lock = getFileWriteLock(filename);
   std::lock_guard<std::mutex> file_guard(*file_lock);
 
+  uint64_t previousSize = 0;
+  std::string previousCid;
   std::vector<std::string> nodes;
   std::vector<std::pair<std::string, std::string>> nodeAddrs;
   {
@@ -491,6 +556,8 @@ int MetadataManager::writeFileData(const std::string &filename, int64_t offset,
       return ENOENT;
     if (data_to_write.empty())
       return 0;
+    previousSize = fileSizes.at(filename);
+    previousCid = fileHashes.at(filename);
     nodes = file->second;
     if (nodes.empty() || !registeredNodes.count(nodes.front()))
       return EIO;
@@ -502,6 +569,15 @@ int MetadataManager::writeFileData(const std::string &filename, int64_t offset,
   }
 
   offset = std::max<int64_t>(offset, 0);
+  // Reads carry the entire file in a single uint32_t-length frame.
+  constexpr auto maxSize = std::numeric_limits<uint32_t>::max();
+  const auto position = static_cast<uint64_t>(offset);
+  if (previousSize > maxSize || position > maxSize ||
+      data_to_write.size() > maxSize - position)
+    return EFBIG;
+  const uint64_t end = position + data_to_write.size();
+  const auto newSize = std::max(previousSize, end);
+  std::string newCid;
   const auto &[primaryID, addr] = nodeAddrs.front();
   const auto separator = addr.find(':');
   const auto ip = addr.substr(0, separator);
@@ -511,14 +587,26 @@ int MetadataManager::writeFileData(const std::string &filename, int64_t offset,
       throw std::invalid_argument("missing port");
     port = std::stoi(addr.substr(separator + 1));
 
+    // Do not bless stale untouched bytes by hashing an unverified readback.
+    std::string original;
+    if (previousSize && (position != 0 || end < previousSize)) {
+      original = simplidfs::readReplica(ip, port, filename,
+                                        simplidfs::ReadPolicy::AllowLegacy);
+      if (!matchesFile(original, previousSize, previousCid))
+        throw std::runtime_error("primary differs from previous file");
+    }
+    newCid = fileCid(original, newSize, position, data_to_write);
+
     Message writeMsg;
     writeMsg._Type = MessageType::WriteFile;
     writeMsg._Filename = filename;
     writeMsg._Content = data_to_write;
     writeMsg._Offset = offset;
 
-    Networking::Client client(ip.c_str(), port);
     const std::string request = Message::Serialize(writeMsg);
+    if (request.size() > maxSize)
+      return EFBIG;
+    Networking::Client client(ip.c_str(), port);
     if (client.Send(request.c_str()) < 0)
       throw std::runtime_error("could not send request");
     const auto reply = client.Receive();
@@ -540,19 +628,15 @@ int MetadataManager::writeFileData(const std::string &filename, int64_t offset,
   // The existing node reply confirms the write operation, without a
   // durability guarantee. Do not publish size or hash before that reply.
   {
-    BlockIO bio;
-    bio.ingest(reinterpret_cast<const std::byte *>(data_to_write.data()),
-               data_to_write.size());
-    auto digest = bio.finalize_hashed();
     std::lock_guard<std::mutex> lock(metadataMutex);
     const auto file = fileMetadata.find(filename);
     if (file == fileMetadata.end() || file->second != nodes)
       return EIO;
-    auto &size = fileSizes[filename];
-    const auto end = static_cast<uint64_t>(offset) +
-                     static_cast<uint64_t>(data_to_write.size());
-    size = std::max(size, end);
-    fileHashes[filename] = std::move(digest.cid);
+    if (fileSizes.at(filename) != previousSize ||
+        fileHashes.at(filename) != previousCid)
+      return EIO;
+    fileSizes[filename] = newSize;
+    fileHashes[filename] = std::move(newCid);
     markDirty();
   }
   out_size_written = data_to_write.size();
@@ -585,9 +669,10 @@ int MetadataManager::writeFileData(const std::string &filename, int64_t offset,
 
     try {
       Networking::Client clientPrimary(ip.c_str(), port);
-      clientPrimary.Send(Message::Serialize(replicateMsg).c_str());
-      (void)clientPrimary.Receive();
-      clientPrimary.Disconnect();
+      if (clientPrimary.Send(Message::Serialize(replicateMsg).c_str()) < 0 ||
+          simplidfs::receiveReadFrame(clientPrimary) !=
+              "Replication command processed.")
+        throw std::runtime_error("unconfirmed replication command");
       healthTracker_.recordSuccess(primaryID);
       healthCache_.recordSuccess(primaryID);
     } catch (const std::exception &e) {
@@ -600,9 +685,10 @@ int MetadataManager::writeFileData(const std::string &filename, int64_t offset,
 
     try {
       Networking::Client clientReplica(replicaIp.c_str(), replicaPort);
-      clientReplica.Send(Message::Serialize(receiveMsg).c_str());
-      (void)clientReplica.Receive();
-      clientReplica.Disconnect();
+      if (clientReplica.Send(Message::Serialize(receiveMsg).c_str()) < 0 ||
+          simplidfs::receiveReadFrame(clientReplica) !=
+              "Receive command processed.")
+        throw std::runtime_error("unconfirmed receive command");
       healthTracker_.recordSuccess(replicaID);
       healthCache_.recordSuccess(replicaID);
     } catch (const std::exception &e) {
@@ -631,8 +717,35 @@ int MetadataManager::truncateFile(const std::string &filename, uint64_t size) {
   if (!waitForFileMetadata(filename)) {
     return ENOENT;
   }
-  std::lock_guard<std::mutex> lock(metadataMutex);
-  fileSizes[filename] = size;
+  std::unique_lock<std::mutex> lock(metadataMutex);
+  if (!fileMetadata.count(filename))
+    return ENOENT;
+  const auto oldSize = fileSizes.at(filename);
+  if (size > oldSize) {
+    if (size > std::numeric_limits<uint32_t>::max())
+      return EFBIG;
+    // Preallocation changes the logical bytes. Verify the old prefix before
+    // extending its CID, without holding the metadata mutex across node I/O.
+    const auto oldCid = fileHashes.at(filename);
+    lock.unlock();
+    std::string prefix;
+    uint64_t count = 0;
+    if (oldSize != 0) {
+      const int error = readFileData(filename, 0, oldSize, prefix, count);
+      if (error != 0)
+        return error;
+      if (count != oldSize)
+        return EIO;
+    }
+    auto extendedCid = fileCid(prefix, size);
+    lock.lock();
+    if (!fileMetadata.count(filename))
+      return ENOENT;
+    if (fileSizes.at(filename) != oldSize || fileHashes.at(filename) != oldCid)
+      return EIO;
+    fileHashes.at(filename) = std::move(extendedCid);
+  }
+  fileSizes.at(filename) = size;
   Logger::getInstance().log(LogLevel::INFO, "[MetadataManager] File " +
                                                 filename + " truncated to " +
                                                 std::to_string(size));
