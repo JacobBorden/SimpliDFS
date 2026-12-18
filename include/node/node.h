@@ -417,6 +417,20 @@ public:
         }
         break;
       }
+      case MessageType::TruncateFile: {
+        if (!allowed("write"))
+          break;
+        // The metaserver supplies the verified physical prefix. Replace the
+        // entire existing file even when the prefix is empty.
+        if (message._Size != message._Content.size() ||
+            !fileSystem.writeFile(message._Filename, message._Content)) {
+          server.Send("EIO", client);
+          break;
+        }
+        server.Send("Truncated.", client);
+        recordSnapshotDelta();
+        break;
+      }
       case MessageType::ReadReplica: {
         if (!allowed("read"))
           break;

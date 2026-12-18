@@ -138,11 +138,13 @@ protected:
 
   std::string request(MessageType type, const std::string &content = {},
                       uint32_t uid = 0, const std::string &name = "copy",
-                      const std::string &address = "127.0.0.1:12452") {
+                      const std::string &address = "127.0.0.1:12452",
+                      uint64_t size = 0) {
     Message msg{};
     msg._Type = type;
     msg._Filename = name;
     msg._Content = content;
+    msg._Size = size;
     msg._NodeAddress = address;
     msg._Uid = uid;
     Networking::Client client("127.0.0.1", 12451);
@@ -189,6 +191,20 @@ protected:
     return result;
   }
 };
+
+TEST_F(ReplicaCopyTest, TruncateRequiresWriteAndAnExactPrefixFrame) {
+  const auto truncate = MessageType::TruncateFile;
+  EXPECT_EQ(request(truncate, {}, 1001), "Access denied");
+  EXPECT_EQ(request(truncate, "partial"), "EIO");
+  EXPECT_EQ(request(truncate, {}, 0, "missing"), "EIO");
+  EXPECT_EQ(request(MessageType::ReadReplica), "original bytes");
+  const std::string prefix("a\0|b\xff", 5);
+  EXPECT_EQ(request(truncate, prefix, 1000, "copy", {}, prefix.size()),
+            "Truncated.");
+  EXPECT_EQ(request(MessageType::ReadReplica), prefix);
+  EXPECT_EQ(request(truncate), "Truncated.");
+  EXPECT_EQ(request(MessageType::ReadReplica), "");
+}
 
 TEST_F(ReplicaCopyTest, ErrorsAndIncompleteFramesPreserveDestination) {
   for (const auto *status : {"ENOENT", "EIO", "Access denied",

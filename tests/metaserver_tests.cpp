@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <fcntl.h>
 #include <fstream>
 #include <limits>
 #include <thread>
@@ -29,15 +30,17 @@ protected:
                     std::string readReply = {},
                     std::string incompleteReadFrame = {},
                     std::string readStatus = "OK",
-                    std::string copyReply = "Receive command processed.")
+                    std::string copyReply = "Receive command processed.",
+                    std::string truncateReply = "Truncated.")
             : server(port) {
           server.startListening();
           th = std::thread([this, expected, replies = std::move(writeReplies),
                             readReply = std::move(readReply),
                             readStatus = std::move(readStatus),
                             copyReply = std::move(copyReply),
+                            truncateReply = std::move(truncateReply),
                             incompleteReadFrame =
-                                std::move(incompleteReadFrame)]() {
+                                std::move(incompleteReadFrame)]() mutable {
             size_t writeCount = 0;
             for (int i = 0; i < expected; i++) {
               Networking::ClientConnection conn;
@@ -70,6 +73,15 @@ protected:
                     continue;
                   }
                   reply = readReply;
+                } else if (msg._Type == MessageType::TruncateFile) {
+                  EXPECT_EQ(msg._Size, msg._Content.size());
+                  if (truncateReply.empty()) {
+                    server.DisconnectClient(conn);
+                    continue;
+                  }
+                  reply = truncateReply;
+                  if (reply == "Truncated.")
+                    readReply = msg._Content;
                 } else if (msg._Type == MessageType::ReceiveFileCommand) {
                   reply = copyReply;
                 } else if (msg._Type == MessageType::ReplicateFileCommand) {
@@ -832,6 +844,124 @@ TEST_F(MetadataManagerTest, ReadFileDataReturnsWrittenContent) {
     ASSERT_EQ(s1.received.size(), 6u);
     EXPECT_EQ(s1.received[4], MessageType::ReadReplica);
     EXPECT_EQ(s1.received[5], MessageType::ReadFile);
+}
+
+TEST_F(MetadataManagerTest, ShrinkPreservesBinaryPrefixAndEofAfterReload) {
+  const std::string original("ack\0|%\nbytes\xff", 13);
+  const std::vector<std::string> nodes = {"Primary", "Second", "Third"};
+  struct Case {
+    size_t length;
+    bool viaOpen;
+  };
+  for (const auto &[length, viaOpen] :
+       {Case{5, false}, Case{0, false}, Case{0, true}}) {
+    SCOPED_TRACE(length);
+    SCOPED_TRACE(viaOpen);
+    MetadataManager manager;
+    for (int i = 0; i < 3; ++i)
+      manager.registerNode(nodes[i], "127.0.0.1", 19060 + i);
+    DummyServer primary(19060, 12, {}, original);
+    DummyServer second(19061, 8, {}, original);
+    DummyServer third(19062, 8, {}, original);
+    EXPECT_EQ(manager.addFile("small", nodes, 0644), 0);
+    uint64_t count = 0;
+    EXPECT_EQ(manager.writeFileData("small", 0, original, count), 0);
+    EXPECT_EQ(count, original.size());
+    const auto prefix = original.substr(0, length);
+    manager.clearDirty();
+    const auto error = viaOpen ? manager.openFile("small", O_WRONLY | O_TRUNC)
+                               : manager.truncateFile("small", prefix.size());
+    EXPECT_EQ(error, 0);
+    EXPECT_TRUE(manager.isDirty());
+    BlockIO hash;
+    hash.ingest(reinterpret_cast<const std::byte *>(prefix.data()),
+                prefix.size());
+    EXPECT_EQ(manager.getFileHash("small"), hash.finalize_hashed().cid);
+    std::string data;
+    EXPECT_EQ(manager.readFileData("small", 0, 99, data, count), 0);
+    EXPECT_EQ(data, prefix);
+    EXPECT_EQ(count, prefix.size());
+    manager.saveMetadata("shrink-files.txt", "shrink-nodes.txt");
+    MetadataManager restored;
+    restored.loadMetadata("shrink-files.txt", "shrink-nodes.txt");
+    std::remove("shrink-files.txt");
+    std::remove("shrink-nodes.txt");
+    EXPECT_EQ(restored.getFileHash("small"), manager.getFileHash("small"));
+    primary.cancel();
+    EXPECT_EQ(restored.readFileData("small", 0, 99, data, count), 0);
+    EXPECT_EQ(data, prefix);
+    EXPECT_EQ(count, prefix.size());
+    EXPECT_EQ(restored.readFileData("small", prefix.size(), 99, data, count),
+              0);
+    EXPECT_TRUE(data.empty());
+    EXPECT_EQ(count, 0u);
+    second.cancel();
+    third.cancel();
+    ASSERT_FALSE(third.received.empty());
+    EXPECT_EQ(third.received.back(), MessageType::TruncateFile);
+  }
+}
+
+TEST_F(MetadataManagerTest, ShrinkRejectsUnconfirmedPrimary) {
+  const std::vector<std::string> nodes = {"Primary", "Second", "Third"};
+  for (const auto *reply :
+       {"EIO", "Unknown request type.", "Access denied", ""}) {
+    SCOPED_TRACE(reply);
+    MetadataManager manager;
+    for (int i = 0; i < 3; ++i)
+      manager.registerNode(nodes[i], "127.0.0.1", 19063 + i);
+    DummyServer primary(19063, 9, {}, "abc", {}, "OK",
+                        "Receive command processed.", reply);
+    DummyServer second(19064, 5), third(19065, 5);
+    EXPECT_EQ(manager.addFile("unchanged", nodes, 0644), 0);
+    uint64_t count = 0;
+    EXPECT_EQ(manager.writeFileData("unchanged", 0, "abc", count), 0);
+    const auto cid = manager.getFileHash("unchanged");
+    manager.clearDirty();
+    EXPECT_EQ(manager.truncateFile("unchanged", 1),
+              std::string(reply) == "Access denied" ? EACCES : EIO);
+    EXPECT_FALSE(manager.isDirty());
+    EXPECT_EQ(manager.getFileHash("unchanged"), cid);
+    std::string data;
+    EXPECT_EQ(manager.readFileData("unchanged", 0, 3, data, count), 0);
+    EXPECT_EQ(data, "abc");
+    primary.cancel();
+    second.cancel();
+    third.cancel();
+    EXPECT_EQ(second.received.size(), 2u);
+    EXPECT_EQ(third.received.size(), 2u);
+  }
+}
+
+TEST_F(MetadataManagerTest, ShrinkRequiresVerifiedSourceAndSkipsFailedCopy) {
+  const std::vector<std::string> nodes = {"Primary", "Second", "Third"};
+  for (bool current : {false, true}) {
+    MetadataManager manager;
+    for (int i = 0; i < 3; ++i)
+      manager.registerNode(nodes[i], "127.0.0.1", 19066 + i);
+    DummyServer primary(19066, 9, {}, "bad");
+    DummyServer second(19067, 8, {}, "old", {}, "OK",
+                       "Receive command processed.", "EIO");
+    DummyServer third(19068, 8, {}, current ? "abc" : "ab!");
+    EXPECT_EQ(manager.addFile("verified", nodes, 0644), 0);
+    uint64_t count = 0;
+    EXPECT_EQ(manager.writeFileData("verified", 0, "abc", count), 0);
+    const auto cid = manager.getFileHash("verified");
+    EXPECT_EQ(manager.truncateFile("verified", 2), current ? 0 : EIO);
+    primary.cancel();
+    if (current) {
+      // Both the stale source and the rejected replacement count as failures.
+      EXPECT_EQ(manager.getNodeHealthState("Second"), NodeState::DEAD);
+      std::string data;
+      EXPECT_EQ(manager.readFileData("verified", 0, 99, data, count), 0);
+      EXPECT_EQ(data, "ab");
+    } else {
+      EXPECT_EQ(manager.getFileHash("verified"), cid);
+      EXPECT_EQ(primary.received.size(), 5u);
+    }
+    second.cancel();
+    third.cancel();
+  }
 }
 
 TEST_F(MetadataManagerTest, TruncateFileUpdatesSize) {

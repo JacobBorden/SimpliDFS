@@ -353,10 +353,15 @@ int MetadataManager::checkAccess(const std::string &filename,
 }
 
 int MetadataManager::openFile(const std::string &filename, uint32_t flags) {
+  return openFile(filename, flags, 0);
+}
+
+int MetadataManager::openFile(const std::string &filename, uint32_t flags,
+                              uint32_t uid) {
   if (!waitForFileMetadata(filename)) {
     return ENOENT;
   }
-  std::lock_guard<std::mutex> lock(metadataMutex);
+  std::unique_lock<std::mutex> lock(metadataMutex);
 
   // O_EXCL without O_CREAT is invalid per POSIX
   if ((flags & O_EXCL) && !(flags & O_CREAT)) {
@@ -379,7 +384,8 @@ int MetadataManager::openFile(const std::string &filename, uint32_t flags) {
   }
 
   if (flags & O_TRUNC) {
-    fileSizes[filename] = 0;
+    lock.unlock();
+    return truncateFile(filename, 0, uid);
   }
 
   Logger::getInstance().log(LogLevel::DEBUG,
@@ -441,10 +447,45 @@ int MetadataManager::readFileData(const std::string &filename, int64_t offset,
     return ENOENT;
   }
 
-  std::vector<std::pair<std::string, std::string>> nodeAddrs;
   const auto fileLock = getFileWriteLock(filename);
   std::lock_guard<std::mutex> fileGuard(*fileLock);
+  std::string full_data;
   uint64_t current_file_size = 0;
+  if (const int error =
+          readVerifiedFile(filename, full_data, current_file_size))
+    return error;
+
+  if (offset < 0)
+    offset = 0;
+  uint64_t u_offset = static_cast<uint64_t>(offset);
+
+  if (u_offset >= current_file_size) {
+    out_data.clear();
+    out_size_read = 0;
+    Logger::getInstance().log(LogLevel::DEBUG,
+                              "[MetadataManager] readFileData for " + filename +
+                                  ": offset past EOF");
+    return 0;
+  }
+
+  uint64_t available_len = current_file_size - u_offset;
+  out_size_read = std::min(size_to_read, available_len);
+  // A missing zero tail is usable only after verification of the entire CID.
+  if (u_offset < full_data.size())
+    out_data.assign(full_data, u_offset, out_size_read);
+  out_data.resize(out_size_read, '\0');
+
+  Logger::getInstance().log(LogLevel::DEBUG,
+                            "[MetadataManager] readFileData for " + filename +
+                                ": returned " + std::to_string(out_size_read) +
+                                " bytes.");
+  return 0;
+}
+
+int MetadataManager::readVerifiedFile(const std::string &filename,
+                                      std::string &full_data,
+                                      uint64_t &current_file_size) {
+  std::vector<std::pair<std::string, std::string>> nodeAddrs;
   std::string expectedCid;
   {
     std::lock_guard<std::mutex> lock(metadataMutex);
@@ -473,9 +514,6 @@ int MetadataManager::readFileData(const std::string &filename, int64_t offset,
     return ERR_NO_REPLICA;
   }
 
-  std::string full_data;
-  bool fetched = false;
-  std::string usedNode;
 
   for (const auto &entry : nodeAddrs) {
     const std::string &nodeID = entry.first;
@@ -492,9 +530,7 @@ int MetadataManager::readFileData(const std::string &filename, int64_t offset,
         throw std::runtime_error("replica differs from acknowledged file");
       healthTracker_.recordSuccess(nodeID);
       healthCache_.recordSuccess(nodeID);
-      fetched = true;
-      usedNode = nodeID;
-      break;
+      return 0;
     } catch (const std::exception &e) {
       Logger::getInstance().log(LogLevel::ERROR,
                                 "[MetadataManager] Failed to read from node " +
@@ -503,35 +539,7 @@ int MetadataManager::readFileData(const std::string &filename, int64_t offset,
     }
   }
 
-  if (!fetched) {
-    return EIO;
-  }
-
-  if (offset < 0)
-    offset = 0;
-  uint64_t u_offset = static_cast<uint64_t>(offset);
-
-  if (u_offset >= current_file_size) {
-    out_data.clear();
-    out_size_read = 0;
-    Logger::getInstance().log(LogLevel::DEBUG,
-                              "[MetadataManager] readFileData for " + filename +
-                                  " on " + usedNode + ": offset past EOF");
-    return 0;
-  }
-
-  uint64_t available_len = current_file_size - u_offset;
-  out_size_read = std::min(size_to_read, available_len);
-  // A missing zero tail is usable only after verification of the entire CID.
-  if (u_offset < full_data.size())
-    out_data.assign(full_data, u_offset, out_size_read);
-  out_data.resize(out_size_read, '\0');
-
-  Logger::getInstance().log(LogLevel::DEBUG,
-                            "[MetadataManager] readFileData for " + filename +
-                                " from " + usedNode + ": returned " +
-                                std::to_string(out_size_read) + " bytes.");
-  return 0;
+  return EIO;
 }
 
 int MetadataManager::writeFileData(const std::string &filename, int64_t offset,
@@ -714,42 +722,106 @@ int MetadataManager::writeFileData(const std::string &filename, int64_t offset,
 }
 
 int MetadataManager::truncateFile(const std::string &filename, uint64_t size) {
-  if (!waitForFileMetadata(filename)) {
+  return truncateFile(filename, size, 0);
+}
+
+int MetadataManager::truncateFile(const std::string &filename, uint64_t size,
+                                  uint32_t uid) {
+  if (!waitForFileMetadata(filename))
     return ENOENT;
-  }
+  const auto fileLock = getFileWriteLock(filename);
+  std::lock_guard<std::mutex> fileGuard(*fileLock);
   std::unique_lock<std::mutex> lock(metadataMutex);
   if (!fileMetadata.count(filename))
     return ENOENT;
   const auto oldSize = fileSizes.at(filename);
-  if (size > oldSize) {
-    if (size > std::numeric_limits<uint32_t>::max())
-      return EFBIG;
-    // Preallocation changes the logical bytes. Verify the old prefix before
-    // extending its CID, without holding the metadata mutex across node I/O.
-    const auto oldCid = fileHashes.at(filename);
-    lock.unlock();
-    std::string prefix;
-    uint64_t count = 0;
-    if (oldSize != 0) {
-      const int error = readFileData(filename, 0, oldSize, prefix, count);
-      if (error != 0)
-        return error;
-      if (count != oldSize)
-        return EIO;
+  if (size == oldSize)
+    return 0;
+  if (size > std::numeric_limits<uint32_t>::max())
+    return EFBIG;
+  const auto oldCid = fileHashes.at(filename);
+  const auto nodes = fileMetadata.at(filename);
+  std::vector<std::string> addresses;
+  if (size < oldSize) {
+    if (nodes.empty())
+      return ERR_NO_REPLICA;
+    for (const auto &node : nodes) {
+      auto it = registeredNodes.find(node);
+      addresses.push_back(it == registeredNodes.end() ? ""
+                                                      : it->second.nodeAddress);
     }
-    auto extendedCid = fileCid(prefix, size);
-    lock.lock();
-    if (!fileMetadata.count(filename))
-      return ENOENT;
-    if (fileSizes.at(filename) != oldSize || fileHashes.at(filename) != oldCid)
-      return EIO;
-    fileHashes.at(filename) = std::move(extendedCid);
   }
+  lock.unlock();
+
+  // Never turn an unverified slice of a stale replica into authoritative data.
+  std::string prefix;
+  if (oldSize) {
+    uint64_t verifiedSize = 0;
+    if (const int error = readVerifiedFile(filename, prefix, verifiedSize))
+      return error;
+    if (verifiedSize != oldSize)
+      return EIO;
+    if (prefix.size() > size)
+      prefix.resize(size);
+  }
+  auto newCid = fileCid(prefix, size);
+  std::string request;
+  const auto replace = [&](size_t index) -> int {
+    const auto &id = nodes[index];
+    try {
+      const auto endpoint = simplidfs::parseReplicaEndpoint(addresses[index]);
+      if (!endpoint)
+        throw std::runtime_error("invalid replica endpoint");
+      const auto &[ip, port] = *endpoint;
+      Networking::Client client(ip.c_str(), port);
+      if (client.Send(request.c_str()) < 0)
+        throw std::runtime_error("could not send truncate request");
+      const auto reply = simplidfs::receiveReadFrame(client);
+      if (reply == "Access denied")
+        return EACCES;
+      if (reply != "Truncated.")
+        throw std::runtime_error("unconfirmed truncate");
+      healthTracker_.recordSuccess(id);
+      healthCache_.recordSuccess(id);
+      return 0;
+    } catch (const std::exception &e) {
+      Logger::getInstance().log(LogLevel::ERROR,
+                                "[MetadataManager] Truncate failed on " + id +
+                                    ": " + e.what());
+      healthCache_.recordFailure(id);
+      return EIO;
+    }
+  };
+  if (size < oldSize) {
+    // Send only stored bytes. The logical zero tail stays sparse. WriteFile
+    // would preserve the suffix, or treat an empty prefix as a create.
+    Message msg;
+    msg._Type = MessageType::TruncateFile;
+    msg._Filename = filename;
+    msg._Uid = uid;
+    msg._Size = prefix.size();
+    msg._Content = std::move(prefix);
+    request = Message::Serialize(msg);
+    if (request.size() > std::numeric_limits<uint32_t>::max())
+      return EFBIG;
+    if (const int error = replace(0))
+      return error;
+  }
+
+  lock.lock();
+  if (!fileMetadata.count(filename))
+    return ENOENT;
+  if (fileMetadata.at(filename) != nodes || fileSizes.at(filename) != oldSize ||
+      fileHashes.at(filename) != oldCid)
+    return EIO;
+  fileHashes.at(filename) = std::move(newCid);
   fileSizes.at(filename) = size;
-  Logger::getInstance().log(LogLevel::INFO, "[MetadataManager] File " +
-                                                filename + " truncated to " +
-                                                std::to_string(size));
   markDirty();
+  lock.unlock();
+  for (size_t i = 1; i < addresses.size(); ++i)
+    replace(i);
+  if (raftNode_)
+    raftNode_->appendCommand("ROOT|" + computeMerkleRoot());
   return 0;
 }
 
@@ -1006,7 +1078,7 @@ void HandleClientConnection(Networking::Server &server_instance,
           // based on flags (RDONLY, WRONLY, etc.) which checkAccess implicitly
           // does for now.
           res_msg._ErrorCode = metadataManager.openFile(
-              norm_path, static_cast<uint32_t>(request._Mode));
+              norm_path, static_cast<uint32_t>(request._Mode), request._Uid);
         }
         std::cerr << "DIAGNOSTIC: HandleClientConnection: About to send "
                      "response for case Open, path '"
@@ -1110,8 +1182,8 @@ void HandleClientConnection(Networking::Server &server_instance,
         Message res_msg;
         res_msg._Type = MessageType::TruncateFileResponse;
         std::string norm_path = normalize_path_to_filename(request._Path);
-        res_msg._ErrorCode =
-            metadataManager.truncateFile(norm_path, request._Size);
+        res_msg._ErrorCode = metadataManager.truncateFile(
+            norm_path, request._Size, request._Uid);
         std::cerr << "DIAGNOSTIC: HandleClientConnection: About to send "
                      "response for case TruncateFile, path '"
                   << request._Path << "'" << std::endl;

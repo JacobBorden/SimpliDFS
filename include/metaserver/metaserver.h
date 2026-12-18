@@ -112,6 +112,10 @@ private:
     return it->second;
   }
 
+  // Caller holds the per-file lock. Returns physical bytes before zero padding.
+  int readVerifiedFile(const std::string &filename, std::string &data,
+                       uint64_t &logicalSize);
+
   /** @brief Mutex protecting the active client set. */
   mutable std::mutex clientMutex;
   /** @brief Set of active client thread ids for debugging. */
@@ -376,6 +380,7 @@ public:
   int checkAccess(const std::string &filename, uint32_t access_mask);
   int openFile(const std::string &filename,
                uint32_t flags); // flags from FUSE open
+  int openFile(const std::string &filename, uint32_t flags, uint32_t uid);
 
   // Retrieve the current content hash (CID) for a file
   std::string getFileHash(const std::string &filename) {
@@ -434,13 +439,16 @@ public:
    *
    * Extending a nonempty file requires a verified read of the old prefix.
    * The metaserver hashes logical zero padding without writing it to nodes.
-   * A concurrent change to size or CID during extension returns EIO.
+   * Shrink replaces the primary with the verified prefix before publishing
+   * size and CID. Other replicas are best effort. This is not a sync barrier.
+   * Reads, writes and truncates on this filename share the same mutex.
    *
    * @param filename Name of the file to modify.
    * @param size     Desired size in bytes.
    * @return 0 on success or an error code on failure.
    */
   int truncateFile(const std::string &filename, uint64_t size);
+  int truncateFile(const std::string &filename, uint64_t size, uint32_t uid);
 
   int renameFileEntry(const std::string &old_filename,
                       const std::string &new_filename);
