@@ -112,6 +112,8 @@ private:
     return it->second;
   }
 
+  void repairReplica(const std::string &filename, const std::string &failed);
+
   // Caller holds the per-file lock. Returns physical bytes before zero padding.
   int readVerifiedFile(const std::string &filename, std::string &data,
                        uint64_t &logicalSize);
@@ -200,151 +202,9 @@ public:
     }
   }
 
-  // Check for nodes that have not sent a heartbeat recently
-  /**
-   * @brief Periodically checks all registered nodes for liveness based on
-   * heartbeat timestamps. If a node exceeds `NODE_TIMEOUT_SECONDS` without a
-   * heartbeat, it's marked as not alive (`isAlive = false`). If a node is
-   * marked as offline, this method triggers the replica redistribution logic
-   * for any files that had replicas on the failed node.
-   * @note This method should be called periodically by the metaserver's main
-   * loop or a dedicated timer thread. It also handles logging for node timeouts
-   * and replica redistribution actions. Network communication to instruct nodes
-   * for replication is handled via the networking library.
-   */
-  void checkForDeadNodes() {
-    std::lock_guard<std::mutex> lock(metadataMutex);
-    time_t currentTime = time(nullptr);
-    for (auto &entry : registeredNodes) {
-      NodeState cacheState = healthCache_.state(entry.first);
-      bool cacheDead = cacheState == NodeState::DEAD;
-      if (entry.second.isAlive &&
-          ((currentTime - entry.second.lastHeartbeat > NODE_TIMEOUT_SECONDS) ||
-           cacheDead)) {
-        entry.second.isAlive = false;
-        std::string deadNodeID = entry.first;
-        std::cout << "Node " << deadNodeID << " timed out. Marked as offline."
-                  << std::endl;
-
-        std::cout << "Starting replica redistribution for files on "
-                  << deadNodeID << std::endl;
-        std::vector<std::pair<std::string, std::string>> tasks;
-
-        // Collect tasks: Iterate through fileMetadata to find files hosted on
-        // the dead node
-        for (const auto &fileEntry : fileMetadata) {
-          const std::string &filename = fileEntry.first;
-          const std::vector<std::string> &currentReplicas = fileEntry.second;
-          if (std::find(currentReplicas.begin(), currentReplicas.end(),
-                        deadNodeID) != currentReplicas.end()) {
-            tasks.push_back({filename, deadNodeID});
-          }
-        }
-
-        // Process tasks: For each file that needs a new replica
-        for (const auto &task : tasks) {
-          const std::string &filename = task.first;
-          const std::string &failedNodeID =
-              task.second; // Renamed for clarity within this loop
-          std::vector<std::string> &currentReplicas = fileMetadata[filename];
-
-          std::cout << "File " << filename << " needs new replica due to "
-                    << failedNodeID << " failure." << std::endl;
-
-          std::string newNodeID = "";
-          // Find a new node for replica
-          for (const auto &nodeEntry : registeredNodes) {
-            const std::string &potentialNodeID = nodeEntry.first;
-            if (nodeEntry.second.isAlive && potentialNodeID != failedNodeID &&
-                std::find(currentReplicas.begin(), currentReplicas.end(),
-                          potentialNodeID) == currentReplicas.end()) {
-              newNodeID = potentialNodeID;
-              break;
-            }
-          }
-
-          if (newNodeID.empty()) {
-            std::cout << "Warning: Could not find a new live node for "
-                      << filename << "." << std::endl;
-            continue; // Skip to next task
-          }
-
-          std::string sourceNodeID = "";
-          // Find a live source node from the remaining replicas
-          for (const std::string &replicaNodeID : currentReplicas) {
-            if (replicaNodeID != failedNodeID &&
-                registeredNodes[replicaNodeID].isAlive) {
-              sourceNodeID = replicaNodeID;
-              break;
-            }
-          }
-
-          if (sourceNodeID.empty()) {
-            std::cout << "Error: No live source replica found for " << filename
-                      << "." << std::endl;
-            continue; // Skip to next task
-          }
-
-          // Update metadata
-          currentReplicas.erase(std::remove(currentReplicas.begin(),
-                                            currentReplicas.end(),
-                                            failedNodeID),
-                                currentReplicas.end());
-          currentReplicas.push_back(newNodeID);
-          std::cout << "Replaced " << failedNodeID << " with " << newNodeID
-                    << " for file " << filename << "." << std::endl;
-
-          Message replicateMsg;
-          replicateMsg._Type = MessageType::ReplicateFileCommand;
-          replicateMsg._Filename = filename;
-          replicateMsg._NodeAddress =
-              registeredNodes[newNodeID].nodeAddress; // Target for replica
-          replicateMsg._Content = sourceNodeID;
-
-          std::string srcAddr = registeredNodes[sourceNodeID].nodeAddress;
-          std::string srcIp = srcAddr.substr(0, srcAddr.find(':'));
-          int srcPort = std::stoi(srcAddr.substr(srcAddr.find(':') + 1));
-          try {
-            Networking::Client c(srcIp.c_str(), srcPort);
-            c.Send(Message::Serialize(replicateMsg).c_str());
-            (void)c.Receive();
-            c.Disconnect();
-            healthCache_.recordSuccess(sourceNodeID);
-          } catch (const std::exception &e) {
-            healthCache_.recordFailure(sourceNodeID);
-            std::cerr << "[MetadataManager] Replicate send failed to "
-                      << sourceNodeID << ": " << e.what() << std::endl;
-          }
-
-          Message receiveMsg;
-          receiveMsg._Type = MessageType::ReceiveFileCommand;
-          receiveMsg._Filename = filename;
-          receiveMsg._NodeAddress = srcAddr; // Source of replica
-          receiveMsg._Content = newNodeID;
-
-          std::string newIp = registeredNodes[newNodeID].nodeAddress.substr(
-              0, registeredNodes[newNodeID].nodeAddress.find(':'));
-          int newPort = std::stoi(registeredNodes[newNodeID].nodeAddress.substr(
-              registeredNodes[newNodeID].nodeAddress.find(':') + 1));
-          try {
-            Networking::Client c(newIp.c_str(), newPort);
-            c.Send(Message::Serialize(receiveMsg).c_str());
-            (void)c.Receive();
-            c.Disconnect();
-            healthCache_.recordSuccess(newNodeID);
-          } catch (const std::exception &e) {
-            healthCache_.recordFailure(newNodeID);
-            std::cerr << "[MetadataManager] Receive send failed to "
-                      << newNodeID << ": " << e.what() << std::endl;
-          }
-        }
-        // After processing all redistributions for a dead node.
-        // Call saveMetadata here if defined, path constants should be
-        // accessible. saveMetadata(FILE_METADATA_PATH, NODE_REGISTRY_PATH); //
-        // Path constants need to be accessible
-      }
-    }
-  }
+  /// Thread-safe. Mark offline nodes and retry unresolved replicas. Network
+  /// operations serialize with writes to the same file, outside metadataMutex.
+  void checkForDeadNodes();
 
   // Add a new file and associate nodes to store the chunks
   /**

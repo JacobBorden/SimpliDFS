@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <fcntl.h>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <thread>
 
@@ -31,10 +32,14 @@ protected:
                     std::string incompleteReadFrame = {},
                     std::string readStatus = "OK",
                     std::string copyReply = "Receive command processed.",
-                    std::string truncateReply = "Truncated.")
+                    std::string truncateReply = "Truncated.",
+                    bool allowCreate = false,
+                    std::function<void()> beforeRead = {})
             : server(port) {
           server.startListening();
-          th = std::thread([this, expected, replies = std::move(writeReplies),
+          th = std::thread([this, expected, allowCreate,
+                            beforeRead = std::move(beforeRead),
+                            replies = std::move(writeReplies),
                             readReply = std::move(readReply),
                             readStatus = std::move(readStatus),
                             copyReply = std::move(copyReply),
@@ -58,6 +63,8 @@ protected:
                     Message::Deserialize(std::string(raw.begin(), raw.end()));
                 received.push_back(msg._Type);
                 if (msg._Type == MessageType::ReadReplica) {
+                  if (beforeRead)
+                    beforeRead();
                   server.Send(readStatus, conn);
                   if (readStatus != "OK") {
                     server.DisconnectClient(conn);
@@ -73,6 +80,10 @@ protected:
                     continue;
                   }
                   reply = readReply;
+                } else if (allowCreate && msg._Type == MessageType::WriteFile &&
+                           msg._Content.empty() && readStatus == "ENOENT") {
+                  readStatus = "OK";
+                  reply = "File " + msg._Filename + " created successfully.";
                 } else if (msg._Type == MessageType::TruncateFile) {
                   EXPECT_EQ(msg._Size, msg._Content.size());
                   if (truncateReply.empty()) {
@@ -984,4 +995,183 @@ TEST_F(MetadataManagerTest, TruncateFileUpdatesSize) {
     s1.stop();
     s2.stop();
     s3.stop();
+}
+
+namespace {
+const std::vector<std::string> originalNodes{"lost", "source", "other"};
+const std::vector<std::string> repairedNodes{"spare", "source", "other"};
+
+void seedRepair(MetadataManager &manager, const std::string &bytes,
+                bool legacy = false) {
+  BlockIO hash;
+  hash.ingest(reinterpret_cast<const std::byte *>(bytes.data()), bytes.size());
+  {
+    std::ofstream files("repair-files.txt");
+    files << "repair|";
+    if (!legacy)
+      files << hash.finalize_hashed().cid << '|';
+    files << "420|" << bytes.size() << "|lost,source,other\n";
+  }
+  std::ofstream("repair-nodes.txt").close();
+  manager.loadMetadata("repair-files.txt", "repair-nodes.txt");
+  std::remove("repair-files.txt");
+  std::remove("repair-nodes.txt");
+  manager.registerNode("lost", "127.0.0.1", 19100);
+  manager.registerNode("source", "127.0.0.1", 19101);
+  manager.registerNode("other", "127.0.0.1", 19102);
+  manager.registerNode("spare", "127.0.0.1", 19103);
+  manager.healthCache().recordFailure("lost");
+  manager.healthCache().recordFailure("lost");
+  manager.clearDirty();
+}
+} // namespace
+
+TEST_F(MetadataManagerTest, RedistributionRetriesFailedCopyAfterReload) {
+  const std::string bytes("ack\0|data", 9);
+  seedRepair(metadataManager, bytes);
+  DummyServer source(19101, 6, {}, bytes);
+  DummyServer failed(19103, 4, {}, bytes, {}, "OK", "EIO");
+  metadataManager.checkForDeadNodes();
+  failed.cancel();
+  EXPECT_EQ(metadataManager.getFileNodes("repair"), originalNodes);
+  EXPECT_EQ(metadataManager.getNodeHealthState("spare"), NodeState::SUSPECT);
+  EXPECT_EQ(failed.received,
+            (std::vector<MessageType>{MessageType::ReadReplica,
+                                      MessageType::ReceiveFileCommand}));
+  EXPECT_TRUE(metadataManager.isDirty());
+  metadataManager.saveMetadata("retry-files.txt", "retry-nodes.txt");
+  MetadataManager restored;
+  restored.loadMetadata("retry-files.txt", "retry-nodes.txt");
+  std::remove("retry-files.txt");
+  std::remove("retry-nodes.txt");
+  restored.clearDirty();
+  DummyServer spare(19104, 6, {}, bytes);
+  restored.registerNode("spare", "127.0.0.1", 19104);
+  restored.checkForDeadNodes();
+  EXPECT_TRUE(restored.isDirty());
+  EXPECT_EQ(restored.getFileNodes("repair"), repairedNodes);
+  EXPECT_EQ(restored.getFileHash("repair"),
+            metadataManager.getFileHash("repair"));
+  restored.clearDirty();
+  restored.checkForDeadNodes();
+  EXPECT_FALSE(restored.isDirty());
+  std::string result;
+  uint64_t count = 0;
+  EXPECT_EQ(restored.readFileData("repair", 0, 99, result, count), 0);
+  EXPECT_EQ(result, bytes);
+  source.cancel();
+  spare.cancel();
+  EXPECT_EQ(spare.received,
+            (std::vector<MessageType>{
+                MessageType::ReadReplica, MessageType::ReceiveFileCommand,
+                MessageType::ReadReplica, MessageType::ReadReplica}));
+}
+
+TEST_F(MetadataManagerTest, RedistributionRejectsStaleReadbackAndRetries) {
+  seedRepair(metadataManager, "valid");
+  DummyServer source(19101, 5, {}, "valid");
+  DummyServer stale(19103, 5, {}, "stale");
+  metadataManager.checkForDeadNodes();
+  stale.cancel();
+  EXPECT_EQ(metadataManager.getFileNodes("repair"), originalNodes);
+  EXPECT_EQ(metadataManager.getNodeHealthState("spare"), NodeState::SUSPECT);
+
+  DummyServer current(19104, 5, {}, "valid");
+  metadataManager.registerNode("spare", "127.0.0.1", 19104);
+  metadataManager.clearDirty();
+  metadataManager.checkForDeadNodes();
+  source.cancel();
+  current.cancel();
+  EXPECT_EQ(metadataManager.getFileNodes("repair"), repairedNodes);
+  EXPECT_TRUE(metadataManager.isDirty());
+}
+
+TEST_F(MetadataManagerTest, RedistributionSkipsStaleSourceAndCreatesEmptyCopy) {
+  seedRepair(metadataManager, "");
+  DummyServer stale(19101, 3, {}, "unexpected");
+  DummyServer current(19102, 3);
+  DummyServer spare(19103, 6, {}, {}, {}, "ENOENT",
+                    "Receive command processed.", "Truncated.", true);
+  metadataManager.checkForDeadNodes();
+  stale.cancel();
+  current.cancel();
+  spare.cancel();
+  EXPECT_EQ(metadataManager.getNodeHealthState("source"), NodeState::SUSPECT);
+  EXPECT_EQ(metadataManager.getFileNodes("repair"), repairedNodes);
+  EXPECT_EQ(spare.received,
+            (std::vector<MessageType>{
+                MessageType::ReadReplica, MessageType::WriteFile,
+                MessageType::ReceiveFileCommand, MessageType::ReadReplica}));
+}
+
+TEST_F(MetadataManagerTest, RedistributionRequiresVerifiedSource) {
+  seedRepair(metadataManager, "valid");
+  DummyServer stale(19101, 3, {}, "stale");
+  DummyServer error(19102, 3, {}, {}, {}, "EIO");
+  DummyServer spare(19103, 3);
+  metadataManager.checkForDeadNodes();
+  stale.cancel();
+  error.cancel();
+  spare.cancel();
+  EXPECT_EQ(metadataManager.getFileNodes("repair"), originalNodes);
+  EXPECT_EQ(metadataManager.getNodeHealthState("source"), NodeState::SUSPECT);
+  EXPECT_EQ(metadataManager.getNodeHealthState("other"), NodeState::SUSPECT);
+  EXPECT_TRUE(spare.received.empty());
+}
+
+TEST_F(MetadataManagerTest, RedistributionRefusesHashlessAndAliasedReplicas) {
+  DummyServer source(19101, 4);
+  DummyServer spare(19103, 4);
+  seedRepair(metadataManager, "", true);
+  metadataManager.checkForDeadNodes();
+  EXPECT_EQ(metadataManager.getFileNodes("repair"), originalNodes);
+  MetadataManager manager;
+  seedRepair(manager, "");
+  manager.registerNode("spare", "127.0.0.1", 19101);
+  manager.checkForDeadNodes();
+  source.cancel();
+  spare.cancel();
+  EXPECT_EQ(manager.getFileNodes("repair"), originalNodes);
+  EXPECT_TRUE(source.received.empty());
+  EXPECT_TRUE(spare.received.empty());
+}
+
+TEST_F(MetadataManagerTest, RedistributionRejectsIncompleteTargetRead) {
+  seedRepair(metadataManager, "");
+  DummyServer source(19101, 4);
+  DummyServer spare(19103, 5, {}, {}, std::string(2, '\0'));
+  metadataManager.checkForDeadNodes();
+  source.cancel();
+  spare.cancel();
+  EXPECT_EQ(metadataManager.getFileNodes("repair"), originalNodes);
+  EXPECT_EQ(metadataManager.getNodeHealthState("spare"), NodeState::SUSPECT);
+  EXPECT_EQ(spare.received,
+            (std::vector<MessageType>{MessageType::ReadReplica}));
+}
+
+TEST_F(MetadataManagerTest, RedistributionRechecksRegistrationAfterCopy) {
+  seedRepair(metadataManager, "valid");
+  DummyServer source(19101, 4, {}, "valid");
+  int reads = 0;
+  DummyServer spare(19103, 5, {}, "valid", {}, "OK",
+                    "Receive command processed.", "Truncated.", false, [&] {
+                      if (++reads == 2)
+                        metadataManager.registerNode("spare", "127.0.0.1",
+                                                     19104);
+                    });
+  metadataManager.checkForDeadNodes();
+  source.cancel();
+  spare.cancel();
+  EXPECT_EQ(reads, 2);
+  EXPECT_EQ(metadataManager.getFileNodes("repair"), originalNodes);
+}
+
+TEST_F(MetadataManagerTest, RedistributionRejectsMalformedDestination) {
+  seedRepair(metadataManager, "valid");
+  DummyServer source(19101, 4, {}, "valid");
+  metadataManager.registerNode("spare", "127.0.0.1:invalid", 19103);
+  EXPECT_NO_THROW(metadataManager.checkForDeadNodes());
+  source.cancel();
+  EXPECT_EQ(metadataManager.getFileNodes("repair"), originalNodes);
+  EXPECT_EQ(metadataManager.getNodeHealthState("spare"), NodeState::SUSPECT);
 }

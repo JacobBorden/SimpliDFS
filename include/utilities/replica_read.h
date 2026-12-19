@@ -38,6 +38,10 @@ inline std::string receiveReadFrame(Networking::Client &client) {
   return {bytes.begin(), bytes.end()};
 }
 
+struct ReplicaNotFound : std::runtime_error {
+  ReplicaNotFound() : std::runtime_error("replica not found") {}
+};
+
 enum class ReadPolicy { RequireStatus, AllowLegacy };
 
 /// Thread-safe. Each request owns its connection and returns only complete
@@ -56,6 +60,8 @@ inline std::string readReplica(const std::string &ip, int port,
     const auto status = receiveReadFrame(client);
     if (status == "OK")
       return receiveReadFrame(client);
+    if (status == "ENOENT")
+      throw ReplicaNotFound{};
     if (policy != ReadPolicy::AllowLegacy || status != "Unknown request type.")
       throw std::runtime_error(
           "replica read failed or returned invalid status");

@@ -33,6 +33,7 @@
 #include <sys/stat.h> // For S_IFDIR, S_IFREG modes
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // Define persistence file paths and separators (already in metaserver.h)
@@ -78,11 +79,6 @@ bool MetadataManager::waitForFileMetadata(const std::string &filename,
   }
   return false;
 }
-
-// Constructor, registerNode, processHeartbeat, checkForDeadNodes,
-// printMetadata, saveMetadata, loadMetadata are assumed to be already
-// implemented (or their stubs are sufficient for now). We will focus on
-// implementing the new/modified methods for FUSE operations.
 
 // Modified addFile to include mode and return an error code
 int MetadataManager::addFile(const std::string &filename,
@@ -436,6 +432,159 @@ static bool matchesFile(std::string_view bytes, uint64_t size,
     return bytes.size() == size;
   return bytes.size() <= size && size <= std::numeric_limits<uint32_t>::max() &&
          fileCid(bytes, size) == cid;
+}
+
+void MetadataManager::checkForDeadNodes() {
+  std::vector<std::pair<std::string, std::string>> repairs;
+  {
+    std::lock_guard<std::mutex> lock(metadataMutex);
+    const auto now = std::time(nullptr);
+    for (auto &[id, node] : registeredNodes) {
+      if (node.isAlive &&
+          (std::difftime(now, node.lastHeartbeat) > NODE_TIMEOUT_SECONDS ||
+           healthCache_.state(id) == NodeState::DEAD)) {
+        node.isAlive = false;
+        markDirty();
+      }
+    }
+    // An offline slot is the retry record, including after a checkpoint reload.
+    for (const auto &[filename, nodes] : fileMetadata) {
+      for (const auto &id : nodes) {
+        const auto node = registeredNodes.find(id);
+        if (node != registeredNodes.end() && !node->second.isAlive)
+          repairs.emplace_back(filename, id);
+      }
+    }
+  }
+  for (const auto &[filename, id] : repairs)
+    repairReplica(filename, id);
+}
+
+static void copyReplica(const std::string &filename,
+                        const std::string &sourceAddress,
+                        const std::string &targetAddress, uint64_t size,
+                        const std::string &cid) {
+  const auto endpoint = simplidfs::parseReplicaEndpoint(targetAddress);
+  if (!endpoint)
+    throw std::invalid_argument("invalid replacement endpoint");
+  const auto &ip = endpoint->first;
+  const int port = endpoint->second;
+  const auto request = [&](MessageType type, const std::string &expected) {
+    Message message;
+    message._Type = type;
+    message._Filename = filename;
+    message._NodeAddress = sourceAddress;
+    Networking::Client client(ip.c_str(), port);
+    if (client.Send(Message::Serialize(message).c_str()) < 0 ||
+        simplidfs::receiveReadFrame(client) != expected)
+      throw std::runtime_error("unconfirmed replica repair");
+  };
+
+  // ReceiveFileCommand replaces an existing file. Only explicit ENOENT
+  // permits creation. Never turn a failed read into an empty file.
+  constexpr auto strict = simplidfs::ReadPolicy::RequireStatus;
+  try {
+    (void)simplidfs::readReplica(ip, port, filename, strict);
+  } catch (const simplidfs::ReplicaNotFound &) {
+    request(MessageType::WriteFile,
+            "File " + filename + " created successfully.");
+  }
+  request(MessageType::ReceiveFileCommand, "Receive command processed.");
+  if (!matchesFile(simplidfs::readReplica(ip, port, filename, strict), size,
+                   cid))
+    throw std::runtime_error("replacement differs from acknowledged file");
+}
+
+void MetadataManager::repairReplica(const std::string &filename,
+                                    const std::string &failed) {
+  const auto fileLock = getFileWriteLock(filename);
+  std::lock_guard<std::mutex> fileGuard(*fileLock);
+  std::unique_lock<std::mutex> lock(metadataMutex);
+  const auto offline = [&] {
+    const auto it = registeredNodes.find(failed);
+    return it != registeredNodes.end() && !it->second.isAlive;
+  };
+  if (!offline() || !fileMetadata.count(filename))
+    return;
+  const auto nodes = fileMetadata.at(filename);
+  const auto slot = std::find(nodes.begin(), nodes.end(), failed);
+  if (slot == nodes.end())
+    return;
+  const auto cid = fileHashes.at(filename);
+  if (cid.empty())
+    return; // Legacy size alone cannot qualify a new replica.
+  const auto size = fileSizes.at(filename);
+  using Peer = std::pair<std::string, std::string>;
+  std::vector<Peer> sources, targets;
+  std::unordered_set<std::string> addresses;
+  for (const auto &id : nodes) {
+    const auto it = registeredNodes.find(id);
+    if (it == registeredNodes.end())
+      continue;
+    addresses.insert(it->second.nodeAddress);
+    if (it->second.isAlive)
+      sources.emplace_back(id, it->second.nodeAddress);
+  }
+  for (const auto &[id, node] : registeredNodes) {
+    if (node.isAlive && !addresses.count(node.nodeAddress))
+      targets.emplace_back(id, node.nodeAddress);
+  }
+  if (targets.empty())
+    return;
+  lock.unlock();
+
+  const auto current =
+      std::find_if(sources.begin(), sources.end(), [&](const Peer &peer) {
+        const auto &[source, address] = peer;
+        try {
+          const auto endpoint = simplidfs::parseReplicaEndpoint(address);
+          if (!endpoint ||
+              !matchesFile(simplidfs::readReplica(
+                               endpoint->first, endpoint->second, filename,
+                               simplidfs::ReadPolicy::RequireStatus),
+                           size, cid))
+            throw std::runtime_error("unverified repair source");
+          healthCache_.recordSuccess(source);
+          return true;
+        } catch (const std::exception &e) {
+          healthCache_.recordFailure(source);
+          Logger::getInstance().log(LogLevel::WARN, "Repair source " + source +
+                                                        ": " + e.what());
+          return false;
+        }
+      });
+  if (current == sources.end())
+    return;
+
+  for (const auto &[target, destination] : targets) {
+    try {
+      copyReplica(filename, current->second, destination, size, cid);
+    } catch (const std::exception &e) {
+      healthCache_.recordFailure(target);
+      Logger::getInstance().log(LogLevel::WARN,
+                                "Repair target " + target + ": " + e.what());
+      continue;
+    }
+    lock.lock();
+    const auto peer = registeredNodes.find(target);
+    if (!offline() || peer == registeredNodes.end() || !peer->second.isAlive ||
+        peer->second.nodeAddress != destination ||
+        healthCache_.state(target) == NodeState::DEAD ||
+        !fileMetadata.count(filename) || fileMetadata.at(filename) != nodes ||
+        fileSizes.at(filename) != size || fileHashes.at(filename) != cid)
+      return;
+    // Registration can change during I/O. Never count one address twice.
+    for (const auto &id : nodes) {
+      const auto it = registeredNodes.find(id);
+      if (it != registeredNodes.end() && it->second.nodeAddress == destination)
+        return;
+    }
+    fileMetadata.at(filename)[static_cast<size_t>(slot - nodes.begin())] =
+        target;
+    markDirty();
+    healthCache_.recordSuccess(target);
+    return;
+  }
 }
 
 int MetadataManager::readFileData(const std::string &filename, int64_t offset,
