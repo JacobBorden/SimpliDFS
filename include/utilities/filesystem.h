@@ -75,6 +75,15 @@ public:
    */
   std::string readFile(const std::string &_pFilename);
 
+  struct ReadResult {
+    int error;
+    std::string data;
+  };
+
+  /// Thread-safe. Returns 0 (including empty files), ENOENT or EIO with the
+  /// data from the same locked lookup.
+  ReadResult readFileWithStatus(const std::string &filename);
+
   /**
    * @brief Deletes a file from the file system.
    * If the file exists, it is removed.

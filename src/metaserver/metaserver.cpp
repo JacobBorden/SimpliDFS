@@ -6,6 +6,7 @@
 #include "blake3.h"
 #include "utilities/blockio.hpp"
 #include "utilities/chunk_store.hpp"
+#include "utilities/cid_utils.hpp"
 #include "utilities/client.h"
 #include "utilities/filesystem.h" // For FileSystem, though not directly used by MM itself for FUSE ops
 #include "utilities/logger.h" // Include the Logger header
@@ -14,6 +15,7 @@
 #include "utilities/metrics.h"
 #include "utilities/networkexception.h"
 #include "utilities/raft.h"
+#include "utilities/replica_read.h"
 #include "utilities/server.h"
 #include <algorithm> // For std::min, std::remove
 #include <cerrno>    // For ENOENT, EACCES etc.
@@ -21,14 +23,17 @@
 #include <fcntl.h> // For open flags like O_RDONLY, O_WRONLY
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <sodium.h>
 #include <sstream>
-#include <string>
+#include <stdexcept>
 #include <string>     // Required for std::string, std::to_string
+#include <string_view>
 #include <sys/stat.h> // For S_IFDIR, S_IFREG modes
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // Define persistence file paths and separators (already in metaserver.h)
@@ -74,11 +79,6 @@ bool MetadataManager::waitForFileMetadata(const std::string &filename,
   }
   return false;
 }
-
-// Constructor, registerNode, processHeartbeat, checkForDeadNodes,
-// printMetadata, saveMetadata, loadMetadata are assumed to be already
-// implemented (or their stubs are sufficient for now). We will focus on
-// implementing the new/modified methods for FUSE operations.
 
 // Modified addFile to include mode and return an error code
 int MetadataManager::addFile(const std::string &filename,
@@ -349,10 +349,15 @@ int MetadataManager::checkAccess(const std::string &filename,
 }
 
 int MetadataManager::openFile(const std::string &filename, uint32_t flags) {
+  return openFile(filename, flags, 0);
+}
+
+int MetadataManager::openFile(const std::string &filename, uint32_t flags,
+                              uint32_t uid) {
   if (!waitForFileMetadata(filename)) {
     return ENOENT;
   }
-  std::lock_guard<std::mutex> lock(metadataMutex);
+  std::unique_lock<std::mutex> lock(metadataMutex);
 
   // O_EXCL without O_CREAT is invalid per POSIX
   if ((flags & O_EXCL) && !(flags & O_CREAT)) {
@@ -375,7 +380,8 @@ int MetadataManager::openFile(const std::string &filename, uint32_t flags) {
   }
 
   if (flags & O_TRUNC) {
-    fileSizes[filename] = 0;
+    lock.unlock();
+    return truncateFile(filename, 0, uid);
   }
 
   Logger::getInstance().log(LogLevel::DEBUG,
@@ -385,19 +391,262 @@ int MetadataManager::openFile(const std::string &filename, uint32_t flags) {
   return 0;
 }
 
+// Match BlockIO's BLAKE3 CID without buffering a second copy of the file.
+// Offset writes retain the untouched prefix and suffix and zero-fill holes.
+static std::string fileCid(std::string_view original, size_t logicalSize,
+                           size_t offset = 0, std::string_view patch = {}) {
+  blake3_hasher hasher;
+  blake3_hasher_init(&hasher);
+  const auto ingest = [&](std::string_view part) {
+    if (!part.empty())
+      blake3_hasher_update(&hasher, part.data(), part.size());
+  };
+  const auto pad = [&](size_t count) {
+    static constexpr char zeros[4096] = {};
+    while (count > 0) {
+      const auto length = std::min(count, sizeof(zeros));
+      ingest({zeros, length});
+      count -= length;
+    }
+  };
+  ingest(original.substr(0, offset));
+  if (offset > original.size())
+    pad(offset - original.size());
+  ingest(patch);
+  const size_t end = offset + patch.size();
+  if (end < original.size())
+    ingest(original.substr(end));
+  // FUSE preallocation can extend the logical size before the last block
+  // reaches storage. Include those trailing zeros in the acknowledged CID.
+  const size_t stored = std::max(end, original.size());
+  if (logicalSize > stored)
+    pad(logicalSize - stored);
+  sgns::utils::DigestArray digest{};
+  blake3_hasher_finalize(&hasher, digest.data(), digest.size());
+  return sgns::utils::digest_to_cid(digest);
+}
+
+static bool matchesFile(std::string_view bytes, uint64_t size,
+                        const std::string &cid) {
+  if (cid.empty())
+    return bytes.size() == size;
+  return bytes.size() <= size && size <= std::numeric_limits<uint32_t>::max() &&
+         fileCid(bytes, size) == cid;
+}
+
+void MetadataManager::checkForDeadNodes() {
+  std::vector<std::pair<std::string, std::string>> repairs;
+  {
+    std::lock_guard<std::mutex> lock(metadataMutex);
+    const auto now = std::time(nullptr);
+    for (auto &[id, node] : registeredNodes) {
+      if (node.isAlive &&
+          (std::difftime(now, node.lastHeartbeat) > NODE_TIMEOUT_SECONDS ||
+           healthCache_.state(id) == NodeState::DEAD)) {
+        node.isAlive = false;
+        markDirty();
+      }
+    }
+    // An offline slot is the retry record, including after a checkpoint reload.
+    for (const auto &[filename, nodes] : fileMetadata) {
+      for (const auto &id : nodes) {
+        const auto node = registeredNodes.find(id);
+        if (node != registeredNodes.end() && !node->second.isAlive)
+          repairs.emplace_back(filename, id);
+      }
+    }
+  }
+  for (const auto &[filename, id] : repairs)
+    repairReplica(filename, id);
+}
+
+static void copyReplica(const std::string &filename,
+                        const std::string &sourceAddress,
+                        const std::string &targetAddress, uint64_t size,
+                        const std::string &cid) {
+  const auto endpoint = simplidfs::parseReplicaEndpoint(targetAddress);
+  if (!endpoint)
+    throw std::invalid_argument("invalid replacement endpoint");
+  const auto &ip = endpoint->first;
+  const int port = endpoint->second;
+  const auto request = [&](MessageType type, const std::string &expected) {
+    Message message;
+    message._Type = type;
+    message._Filename = filename;
+    message._NodeAddress = sourceAddress;
+    Networking::Client client(ip.c_str(), port);
+    if (client.Send(Message::Serialize(message).c_str()) < 0 ||
+        simplidfs::receiveReadFrame(client) != expected)
+      throw std::runtime_error("unconfirmed replica repair");
+  };
+
+  // ReceiveFileCommand replaces an existing file. Only explicit ENOENT
+  // permits creation. Never turn a failed read into an empty file.
+  constexpr auto strict = simplidfs::ReadPolicy::RequireStatus;
+  try {
+    (void)simplidfs::readReplica(ip, port, filename, strict);
+  } catch (const simplidfs::ReplicaNotFound &) {
+    request(MessageType::WriteFile,
+            "File " + filename + " created successfully.");
+  }
+  request(MessageType::ReceiveFileCommand, "Receive command processed.");
+  if (!matchesFile(simplidfs::readReplica(ip, port, filename, strict), size,
+                   cid))
+    throw std::runtime_error("replacement differs from acknowledged file");
+}
+
+void MetadataManager::repairReplica(const std::string &filename,
+                                    const std::string &failed) {
+  const auto fileLock = getFileWriteLock(filename);
+  std::lock_guard<std::mutex> fileGuard(*fileLock);
+  std::unique_lock<std::mutex> lock(metadataMutex);
+  const auto offline = [&] {
+    const auto it = registeredNodes.find(failed);
+    return it != registeredNodes.end() && !it->second.isAlive;
+  };
+  if (!offline() || !fileMetadata.count(filename))
+    return;
+  const auto nodes = fileMetadata.at(filename);
+  const auto slot = std::find(nodes.begin(), nodes.end(), failed);
+  if (slot == nodes.end())
+    return;
+  const auto cid = fileHashes.at(filename);
+  if (cid.empty())
+    return; // Legacy size alone cannot qualify a new replica.
+  const auto size = fileSizes.at(filename);
+  using Peer = std::pair<std::string, std::string>;
+  std::vector<Peer> sources, targets;
+  std::unordered_set<std::string> addresses;
+  for (const auto &id : nodes) {
+    const auto it = registeredNodes.find(id);
+    if (it == registeredNodes.end())
+      continue;
+    addresses.insert(it->second.nodeAddress);
+    if (it->second.isAlive)
+      sources.emplace_back(id, it->second.nodeAddress);
+  }
+  for (const auto &[id, node] : registeredNodes) {
+    if (node.isAlive && !addresses.count(node.nodeAddress))
+      targets.emplace_back(id, node.nodeAddress);
+  }
+  if (targets.empty())
+    return;
+  lock.unlock();
+
+  const auto current =
+      std::find_if(sources.begin(), sources.end(), [&](const Peer &peer) {
+        const auto &[source, address] = peer;
+        try {
+          const auto endpoint = simplidfs::parseReplicaEndpoint(address);
+          if (!endpoint ||
+              !matchesFile(simplidfs::readReplica(
+                               endpoint->first, endpoint->second, filename,
+                               simplidfs::ReadPolicy::RequireStatus),
+                           size, cid))
+            throw std::runtime_error("unverified repair source");
+          healthCache_.recordSuccess(source);
+          return true;
+        } catch (const std::exception &e) {
+          healthCache_.recordFailure(source);
+          Logger::getInstance().log(LogLevel::WARN, "Repair source " + source +
+                                                        ": " + e.what());
+          return false;
+        }
+      });
+  if (current == sources.end())
+    return;
+
+  for (const auto &[target, destination] : targets) {
+    try {
+      copyReplica(filename, current->second, destination, size, cid);
+    } catch (const std::exception &e) {
+      healthCache_.recordFailure(target);
+      Logger::getInstance().log(LogLevel::WARN,
+                                "Repair target " + target + ": " + e.what());
+      continue;
+    }
+    lock.lock();
+    const auto peer = registeredNodes.find(target);
+    if (!offline() || peer == registeredNodes.end() || !peer->second.isAlive ||
+        peer->second.nodeAddress != destination ||
+        healthCache_.state(target) == NodeState::DEAD ||
+        !fileMetadata.count(filename) || fileMetadata.at(filename) != nodes ||
+        fileSizes.at(filename) != size || fileHashes.at(filename) != cid)
+      return;
+    // Registration can change during I/O. Never count one address twice.
+    for (const auto &id : nodes) {
+      const auto it = registeredNodes.find(id);
+      if (it != registeredNodes.end() && it->second.nodeAddress == destination)
+        return;
+    }
+    fileMetadata.at(filename)[static_cast<size_t>(slot - nodes.begin())] =
+        target;
+    markDirty();
+    healthCache_.recordSuccess(target);
+    return;
+  }
+}
+
 int MetadataManager::readFileData(const std::string &filename, int64_t offset,
                                   uint64_t size_to_read, std::string &out_data,
                                   uint64_t &out_size_read) {
+  out_data.clear();
+  out_size_read = 0;
   if (!waitForFileMetadata(filename)) {
     return ENOENT;
   }
 
-  std::vector<std::pair<std::string, std::string>> nodeAddrs;
+  const auto fileLock = getFileWriteLock(filename);
+  std::lock_guard<std::mutex> fileGuard(*fileLock);
+  std::string full_data;
   uint64_t current_file_size = 0;
+  if (const int error =
+          readVerifiedFile(filename, full_data, current_file_size))
+    return error;
+
+  if (offset < 0)
+    offset = 0;
+  uint64_t u_offset = static_cast<uint64_t>(offset);
+
+  if (u_offset >= current_file_size) {
+    out_data.clear();
+    out_size_read = 0;
+    Logger::getInstance().log(LogLevel::DEBUG,
+                              "[MetadataManager] readFileData for " + filename +
+                                  ": offset past EOF");
+    return 0;
+  }
+
+  uint64_t available_len = current_file_size - u_offset;
+  out_size_read = std::min(size_to_read, available_len);
+  // A missing zero tail is usable only after verification of the entire CID.
+  if (u_offset < full_data.size())
+    out_data.assign(full_data, u_offset, out_size_read);
+  out_data.resize(out_size_read, '\0');
+
+  Logger::getInstance().log(LogLevel::DEBUG,
+                            "[MetadataManager] readFileData for " + filename +
+                                ": returned " + std::to_string(out_size_read) +
+                                " bytes.");
+  return 0;
+}
+
+int MetadataManager::readVerifiedFile(const std::string &filename,
+                                      std::string &full_data,
+                                      uint64_t &current_file_size) {
+  std::vector<std::pair<std::string, std::string>> nodeAddrs;
+  std::string expectedCid;
   {
     std::lock_guard<std::mutex> lock(metadataMutex);
-    auto nodes = fileMetadata[filename];
+    const auto file = fileMetadata.find(filename);
+    if (file == fileMetadata.end())
+      return ENOENT;
+    const auto &nodes = file->second;
+    expectedCid = fileHashes.at(filename);
     for (const auto &n : nodes) {
+      // Hashless legacy metadata cannot establish a secondary's freshness.
+      if (expectedCid.empty() && n != nodes.front())
+        break;
       auto it = registeredNodes.find(n);
       if (it != registeredNodes.end()) {
         nodeAddrs.emplace_back(n, it->second.nodeAddress);
@@ -414,32 +663,23 @@ int MetadataManager::readFileData(const std::string &filename, int64_t offset,
     return ERR_NO_REPLICA;
   }
 
-  std::string full_data;
-  bool fetched = false;
-  std::string usedNode;
 
   for (const auto &entry : nodeAddrs) {
     const std::string &nodeID = entry.first;
     const std::string &addr = entry.second;
-    std::string ip = addr.substr(0, addr.find(':'));
-    int port = std::stoi(addr.substr(addr.find(':') + 1));
-
     try {
-      Message readMsg;
-      readMsg._Type = MessageType::ReadFile;
-      readMsg._Filename = filename;
+      const auto endpoint = simplidfs::parseReplicaEndpoint(addr);
+      if (!endpoint)
+        throw std::invalid_argument("invalid replica endpoint");
+      const auto &[ip, port] = *endpoint;
 
-      Networking::Client client(ip.c_str(), port);
-      client.Send(Message::Serialize(readMsg).c_str());
-      std::vector<char> vec = client.Receive();
-      client.Disconnect();
-
-      full_data.assign(vec.begin(), vec.end());
+      full_data = simplidfs::readReplica(ip, port, filename,
+                                         simplidfs::ReadPolicy::AllowLegacy);
+      if (!matchesFile(full_data, current_file_size, expectedCid))
+        throw std::runtime_error("replica differs from acknowledged file");
       healthTracker_.recordSuccess(nodeID);
       healthCache_.recordSuccess(nodeID);
-      fetched = true;
-      usedNode = nodeID;
-      break;
+      return 0;
     } catch (const std::exception &e) {
       Logger::getInstance().log(LogLevel::ERROR,
                                 "[MetadataManager] Failed to read from node " +
@@ -448,37 +688,13 @@ int MetadataManager::readFileData(const std::string &filename, int64_t offset,
     }
   }
 
-  if (!fetched) {
-    return EIO;
-  }
-
-  if (offset < 0)
-    offset = 0;
-  uint64_t u_offset = static_cast<uint64_t>(offset);
-
-  if (u_offset >= full_data.size()) {
-    out_data.clear();
-    out_size_read = 0;
-    Logger::getInstance().log(LogLevel::DEBUG,
-                              "[MetadataManager] readFileData for " + filename +
-                                  " on " + usedNode + ": offset past EOF");
-    return 0;
-  }
-
-  uint64_t available_len = full_data.size() - u_offset;
-  out_size_read = std::min(size_to_read, available_len);
-  out_data.assign(full_data.data() + u_offset, out_size_read);
-
-  Logger::getInstance().log(LogLevel::DEBUG,
-                            "[MetadataManager] readFileData for " + filename +
-                                " from " + usedNode + ": returned " +
-                                std::to_string(out_size_read) + " bytes.");
-  return 0;
+  return EIO;
 }
 
 int MetadataManager::writeFileData(const std::string &filename, int64_t offset,
                                    const std::string &data_to_write,
                                    uint64_t &out_size_written) {
+  out_size_written = 0;
   if (!waitForFileMetadata(filename)) {
     return ENOENT;
   }
@@ -486,57 +702,57 @@ int MetadataManager::writeFileData(const std::string &filename, int64_t offset,
   auto file_lock = getFileWriteLock(filename);
   std::lock_guard<std::mutex> file_guard(*file_lock);
 
+  uint64_t previousSize = 0;
+  std::string previousCid;
+  std::vector<std::string> nodes;
   std::vector<std::pair<std::string, std::string>> nodeAddrs;
-  std::unique_lock<std::mutex> lock(metadataMutex);
-  Logger::getInstance().log(
-      LogLevel::DEBUG,
-      "[MetadataManager] writeFileData: dispatching write for " + filename);
-
-  out_size_written = data_to_write.length();
-  if (offset < 0)
-    offset = 0; // Treat negative offset as 0 for this logic
-
-  uint64_t write_end_offset = static_cast<uint64_t>(offset) + out_size_written;
-
-  // Update file size if this write extends the file
-  if (!fileSizes.count(filename) || write_end_offset > fileSizes.at(filename)) {
-    fileSizes[filename] = write_end_offset;
-    Logger::getInstance().log(LogLevel::INFO,
-                              "[MetadataManager] File " + filename +
-                                  " size updated to " +
-                                  std::to_string(fileSizes[filename]));
-    markDirty();
-  }
-
-  // Update hash based on this write (simplified: hash only written data)
   {
-    BlockIO bio;
-    std::vector<std::byte> bytes;
-    for (char c : data_to_write)
-      bytes.push_back(std::byte(c));
-    if (!bytes.empty())
-      bio.ingest(bytes.data(), bytes.size());
-    DigestResult dr = bio.finalize_hashed();
-    fileHashes[filename] = dr.cid;
-  }
-
-  uint64_t current_size = fileSizes[filename];
-  // Prepare node addresses for network operations then release lock
-  const auto nodes = fileMetadata[filename];
-  for (const auto &n : nodes) {
-    auto it = registeredNodes.find(n);
-    if (it != registeredNodes.end()) {
-      nodeAddrs.emplace_back(n, it->second.nodeAddress);
+    std::lock_guard<std::mutex> lock(metadataMutex);
+    const auto file = fileMetadata.find(filename);
+    if (file == fileMetadata.end())
+      return ENOENT;
+    if (data_to_write.empty())
+      return 0;
+    previousSize = fileSizes.at(filename);
+    previousCid = fileHashes.at(filename);
+    nodes = file->second;
+    if (nodes.empty() || !registeredNodes.count(nodes.front()))
+      return EIO;
+    for (const auto &node : nodes) {
+      const auto it = registeredNodes.find(node);
+      if (it != registeredNodes.end())
+        nodeAddrs.emplace_back(node, it->second.nodeAddress);
     }
   }
-  lock.unlock();
 
-  // Send write command to the primary node (first in replica list)
-  if (!nodeAddrs.empty()) {
-    const std::string &primaryID = nodeAddrs.front().first;
-    const std::string &addr = nodeAddrs.front().second;
-    std::string ip = addr.substr(0, addr.find(':'));
-    int port = std::stoi(addr.substr(addr.find(':') + 1));
+  offset = std::max<int64_t>(offset, 0);
+  // Reads carry the entire file in a single uint32_t-length frame.
+  constexpr auto maxSize = std::numeric_limits<uint32_t>::max();
+  const auto position = static_cast<uint64_t>(offset);
+  if (previousSize > maxSize || position > maxSize ||
+      data_to_write.size() > maxSize - position)
+    return EFBIG;
+  const uint64_t end = position + data_to_write.size();
+  const auto newSize = std::max(previousSize, end);
+  std::string newCid;
+  const auto &[primaryID, addr] = nodeAddrs.front();
+  const auto separator = addr.find(':');
+  const auto ip = addr.substr(0, separator);
+  int port;
+  try {
+    if (separator == std::string::npos)
+      throw std::invalid_argument("missing port");
+    port = std::stoi(addr.substr(separator + 1));
+
+    // Do not bless stale untouched bytes by hashing an unverified readback.
+    std::string original;
+    if (previousSize && (position != 0 || end < previousSize)) {
+      original = simplidfs::readReplica(ip, port, filename,
+                                        simplidfs::ReadPolicy::AllowLegacy);
+      if (!matchesFile(original, previousSize, previousCid))
+        throw std::runtime_error("primary differs from previous file");
+    }
+    newCid = fileCid(original, newSize, position, data_to_write);
 
     Message writeMsg;
     writeMsg._Type = MessageType::WriteFile;
@@ -544,70 +760,100 @@ int MetadataManager::writeFileData(const std::string &filename, int64_t offset,
     writeMsg._Content = data_to_write;
     writeMsg._Offset = offset;
 
+    const std::string request = Message::Serialize(writeMsg);
+    if (request.size() > maxSize)
+      return EFBIG;
+    Networking::Client client(ip.c_str(), port);
+    if (client.Send(request.c_str()) < 0)
+      throw std::runtime_error("could not send request");
+    const auto reply = client.Receive();
+    const std::string response(reply.begin(), reply.end());
+    if (response == "Access denied")
+      return EACCES;
+    if (response != "File " + filename + " written successfully.")
+      throw std::runtime_error("write was not confirmed");
+    healthTracker_.recordSuccess(primaryID);
+    healthCache_.recordSuccess(primaryID);
+  } catch (const std::exception &e) {
+    Logger::getInstance().log(LogLevel::ERROR,
+                              "[MetadataManager] Primary write failed on " +
+                                  primaryID + ": " + e.what());
+    healthCache_.recordFailure(primaryID);
+    return EIO;
+  }
+
+  // The existing node reply confirms the write operation, without a
+  // durability guarantee. Do not publish size or hash before that reply.
+  {
+    std::lock_guard<std::mutex> lock(metadataMutex);
+    const auto file = fileMetadata.find(filename);
+    if (file == fileMetadata.end() || file->second != nodes)
+      return EIO;
+    if (fileSizes.at(filename) != previousSize ||
+        fileHashes.at(filename) != previousCid)
+      return EIO;
+    fileSizes[filename] = newSize;
+    fileHashes[filename] = std::move(newCid);
+    markDirty();
+  }
+  out_size_written = data_to_write.size();
+
+  // Replicate to other nodes
+  for (size_t i = 1; i < nodeAddrs.size(); ++i) {
+    const std::string &replicaID = nodeAddrs[i].first;
+    const std::string &replicaAddr = nodeAddrs[i].second;
+    const auto endpoint = simplidfs::parseReplicaEndpoint(replicaAddr);
+    if (!endpoint) {
+      Logger::getInstance().log(
+          LogLevel::ERROR,
+          "[MetadataManager] Invalid address for replica " + replicaID);
+      healthCache_.recordFailure(replicaID);
+      continue;
+    }
+    const auto &[replicaIp, replicaPort] = *endpoint;
+
+    Message replicateMsg;
+    replicateMsg._Type = MessageType::ReplicateFileCommand;
+    replicateMsg._Filename = filename;
+    replicateMsg._NodeAddress = replicaAddr;
+    replicateMsg._Content = primaryID;
+
+    Message receiveMsg;
+    receiveMsg._Type = MessageType::ReceiveFileCommand;
+    receiveMsg._Filename = filename;
+    receiveMsg._NodeAddress = addr;
+    receiveMsg._Content = replicaID;
+
     try {
-      Networking::Client client(ip.c_str(), port);
-      client.Send(Message::Serialize(writeMsg).c_str());
-      (void)client.Receive();
-      client.Disconnect();
+      Networking::Client clientPrimary(ip.c_str(), port);
+      if (clientPrimary.Send(Message::Serialize(replicateMsg).c_str()) < 0 ||
+          simplidfs::receiveReadFrame(clientPrimary) !=
+              "Replication command processed.")
+        throw std::runtime_error("unconfirmed replication command");
       healthTracker_.recordSuccess(primaryID);
       healthCache_.recordSuccess(primaryID);
     } catch (const std::exception &e) {
       Logger::getInstance().log(
           LogLevel::ERROR,
-          "[MetadataManager] Failed to send write to primary node " +
-              primaryID + ": " + e.what());
+          "[MetadataManager] Failed to send replicate command to " + primaryID +
+              ": " + e.what());
       healthCache_.recordFailure(primaryID);
     }
 
-    // Replicate to other nodes
-    for (size_t i = 1; i < nodeAddrs.size(); ++i) {
-      const std::string &replicaID = nodeAddrs[i].first;
-      const std::string &replicaAddr = nodeAddrs[i].second;
-      std::string replicaIp = replicaAddr.substr(0, replicaAddr.find(':'));
-      int replicaPort =
-          std::stoi(replicaAddr.substr(replicaAddr.find(':') + 1));
-
-      Message replicateMsg;
-      replicateMsg._Type = MessageType::ReplicateFileCommand;
-      replicateMsg._Filename = filename;
-      replicateMsg._NodeAddress = replicaAddr;
-      replicateMsg._Content = primaryID;
-
-      Message receiveMsg;
-      receiveMsg._Type = MessageType::ReceiveFileCommand;
-      receiveMsg._Filename = filename;
-      receiveMsg._NodeAddress = addr;
-      receiveMsg._Content = replicaID;
-
-      try {
-        Networking::Client clientPrimary(ip.c_str(), port);
-        clientPrimary.Send(Message::Serialize(replicateMsg).c_str());
-        (void)clientPrimary.Receive();
-        clientPrimary.Disconnect();
-        healthTracker_.recordSuccess(primaryID);
-        healthCache_.recordSuccess(primaryID);
-      } catch (const std::exception &e) {
-        Logger::getInstance().log(
-            LogLevel::ERROR,
-            "[MetadataManager] Failed to send replicate command to " +
-                primaryID + ": " + e.what());
-        healthCache_.recordFailure(primaryID);
-      }
-
-      try {
-        Networking::Client clientReplica(replicaIp.c_str(), replicaPort);
-        clientReplica.Send(Message::Serialize(receiveMsg).c_str());
-        (void)clientReplica.Receive();
-        clientReplica.Disconnect();
-        healthTracker_.recordSuccess(replicaID);
-        healthCache_.recordSuccess(replicaID);
-      } catch (const std::exception &e) {
-        Logger::getInstance().log(
-            LogLevel::ERROR,
-            "[MetadataManager] Failed to send receive command to " + replicaID +
-                ": " + e.what());
-        healthCache_.recordFailure(replicaID);
-      }
+    try {
+      Networking::Client clientReplica(replicaIp.c_str(), replicaPort);
+      if (clientReplica.Send(Message::Serialize(receiveMsg).c_str()) < 0 ||
+          simplidfs::receiveReadFrame(clientReplica) !=
+              "Receive command processed.")
+        throw std::runtime_error("unconfirmed receive command");
+      healthTracker_.recordSuccess(replicaID);
+      healthCache_.recordSuccess(replicaID);
+    } catch (const std::exception &e) {
+      Logger::getInstance().log(
+          LogLevel::ERROR,
+          "[MetadataManager] Failed to send receive command to " + replicaID +
+              ": " + e.what());
+      healthCache_.recordFailure(replicaID);
     }
   }
 
@@ -616,25 +862,115 @@ int MetadataManager::writeFileData(const std::string &filename, int64_t offset,
     raftNode_->appendCommand("ROOT|" + rootCid);
   }
 
-  Logger::getInstance().log(
-      LogLevel::DEBUG,
-      "[MetadataManager] writeFileData for " + filename + ": " +
-          std::to_string(out_size_written) + " bytes 'written' at offset " +
-          std::to_string(offset) +
-          ". New potential size: " + std::to_string(current_size));
+  Logger::getInstance().log(LogLevel::DEBUG,
+                            "[MetadataManager] writeFileData for " + filename +
+                                ": " + std::to_string(out_size_written) +
+                                " bytes written at offset " +
+                                std::to_string(offset) + ".");
   return 0; // Success
 }
 
 int MetadataManager::truncateFile(const std::string &filename, uint64_t size) {
-  if (!waitForFileMetadata(filename)) {
+  return truncateFile(filename, size, 0);
+}
+
+int MetadataManager::truncateFile(const std::string &filename, uint64_t size,
+                                  uint32_t uid) {
+  if (!waitForFileMetadata(filename))
     return ENOENT;
+  const auto fileLock = getFileWriteLock(filename);
+  std::lock_guard<std::mutex> fileGuard(*fileLock);
+  std::unique_lock<std::mutex> lock(metadataMutex);
+  if (!fileMetadata.count(filename))
+    return ENOENT;
+  const auto oldSize = fileSizes.at(filename);
+  if (size == oldSize)
+    return 0;
+  if (size > std::numeric_limits<uint32_t>::max())
+    return EFBIG;
+  const auto oldCid = fileHashes.at(filename);
+  const auto nodes = fileMetadata.at(filename);
+  std::vector<std::string> addresses;
+  if (size < oldSize) {
+    if (nodes.empty())
+      return ERR_NO_REPLICA;
+    for (const auto &node : nodes) {
+      auto it = registeredNodes.find(node);
+      addresses.push_back(it == registeredNodes.end() ? ""
+                                                      : it->second.nodeAddress);
+    }
   }
-  std::lock_guard<std::mutex> lock(metadataMutex);
-  fileSizes[filename] = size;
-  Logger::getInstance().log(LogLevel::INFO, "[MetadataManager] File " +
-                                                filename + " truncated to " +
-                                                std::to_string(size));
+  lock.unlock();
+
+  // Never turn an unverified slice of a stale replica into authoritative data.
+  std::string prefix;
+  if (oldSize) {
+    uint64_t verifiedSize = 0;
+    if (const int error = readVerifiedFile(filename, prefix, verifiedSize))
+      return error;
+    if (verifiedSize != oldSize)
+      return EIO;
+    if (prefix.size() > size)
+      prefix.resize(size);
+  }
+  auto newCid = fileCid(prefix, size);
+  std::string request;
+  const auto replace = [&](size_t index) -> int {
+    const auto &id = nodes[index];
+    try {
+      const auto endpoint = simplidfs::parseReplicaEndpoint(addresses[index]);
+      if (!endpoint)
+        throw std::runtime_error("invalid replica endpoint");
+      const auto &[ip, port] = *endpoint;
+      Networking::Client client(ip.c_str(), port);
+      if (client.Send(request.c_str()) < 0)
+        throw std::runtime_error("could not send truncate request");
+      const auto reply = simplidfs::receiveReadFrame(client);
+      if (reply == "Access denied")
+        return EACCES;
+      if (reply != "Truncated.")
+        throw std::runtime_error("unconfirmed truncate");
+      healthTracker_.recordSuccess(id);
+      healthCache_.recordSuccess(id);
+      return 0;
+    } catch (const std::exception &e) {
+      Logger::getInstance().log(LogLevel::ERROR,
+                                "[MetadataManager] Truncate failed on " + id +
+                                    ": " + e.what());
+      healthCache_.recordFailure(id);
+      return EIO;
+    }
+  };
+  if (size < oldSize) {
+    // Send only stored bytes. The logical zero tail stays sparse. WriteFile
+    // would preserve the suffix, or treat an empty prefix as a create.
+    Message msg;
+    msg._Type = MessageType::TruncateFile;
+    msg._Filename = filename;
+    msg._Uid = uid;
+    msg._Size = prefix.size();
+    msg._Content = std::move(prefix);
+    request = Message::Serialize(msg);
+    if (request.size() > std::numeric_limits<uint32_t>::max())
+      return EFBIG;
+    if (const int error = replace(0))
+      return error;
+  }
+
+  lock.lock();
+  if (!fileMetadata.count(filename))
+    return ENOENT;
+  if (fileMetadata.at(filename) != nodes || fileSizes.at(filename) != oldSize ||
+      fileHashes.at(filename) != oldCid)
+    return EIO;
+  fileHashes.at(filename) = std::move(newCid);
+  fileSizes.at(filename) = size;
   markDirty();
+  lock.unlock();
+  for (size_t i = 1; i < addresses.size(); ++i)
+    replace(i);
+  if (raftNode_)
+    raftNode_->appendCommand("ROOT|" + computeMerkleRoot());
   return 0;
 }
 
@@ -891,7 +1227,7 @@ void HandleClientConnection(Networking::Server &server_instance,
           // based on flags (RDONLY, WRONLY, etc.) which checkAccess implicitly
           // does for now.
           res_msg._ErrorCode = metadataManager.openFile(
-              norm_path, static_cast<uint32_t>(request._Mode));
+              norm_path, static_cast<uint32_t>(request._Mode), request._Uid);
         }
         std::cerr << "DIAGNOSTIC: HandleClientConnection: About to send "
                      "response for case Open, path '"
@@ -995,8 +1331,8 @@ void HandleClientConnection(Networking::Server &server_instance,
         Message res_msg;
         res_msg._Type = MessageType::TruncateFileResponse;
         std::string norm_path = normalize_path_to_filename(request._Path);
-        res_msg._ErrorCode =
-            metadataManager.truncateFile(norm_path, request._Size);
+        res_msg._ErrorCode = metadataManager.truncateFile(
+            norm_path, request._Size, request._Uid);
         std::cerr << "DIAGNOSTIC: HandleClientConnection: About to send "
                      "response for case TruncateFile, path '"
                   << request._Path << "'" << std::endl;

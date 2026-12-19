@@ -3,6 +3,7 @@
 #include "utilities/key_manager.hpp"
 #include "utilities/logger.h"
 #include <algorithm>
+#include <cerrno>
 #include <cstddef> // For std::byte
 #include <cstdio>  // For std::remove
 #include <gtest/gtest.h>
@@ -357,6 +358,7 @@ TEST_F(FileSystemTestFix, ReadOldFormatFile) {
   // 2. It will throw "Missing required metadata..."
   // 3. The catch block will return "".
   EXPECT_EQ(fs.readFile(filename), "");
+  EXPECT_EQ(fs.readFileWithStatus(filename).error, EIO);
   // This isn't testing reading old raw data, but rather how it handles missing
   // metadata for new data.
 }

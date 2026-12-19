@@ -103,6 +103,18 @@ bool Networking::Client::InitClientSocket()
 	return true;
 }
 
+namespace {
+int resolveClientAddress(PCSTR host, const char *port, const addrinfo &hints,
+                         std::shared_ptr<addrinfo> &result) {
+  addrinfo *addresses = nullptr;
+  const int error = getaddrinfo(host, port, &hints, &addresses);
+  if (error == 0) {
+    result.reset(addresses, freeaddrinfo);
+  }
+  return error;
+}
+} // namespace
+
 // Create a TCP socket
 bool Networking::Client::CreateClientTCPSocket(PCSTR _pHost, int _pPort)
 {
@@ -120,7 +132,8 @@ bool Networking::Client::CreateClientTCPSocket(PCSTR _pHost, int _pPort)
     hints.ai_protocol = IPPROTO_TCP;
 
     std::string portStr = std::to_string(_pPort);
-    int errorCode = getaddrinfo(_pHost, portStr.c_str(), &hints, &hostAddressInfo);
+    int errorCode =
+        resolveClientAddress(_pHost, portStr.c_str(), hints, hostAddressInfo);
 
     if(errorCode)
     {
@@ -157,67 +170,79 @@ bool Networking::Client::CreateClientUDPSocket(PCSTR _pHost, int _pPort)
 
 	// Get the address info for the specified host and port
 	std::string portStr = std::to_string(_pPort);
-	int errorCode = getaddrinfo(_pHost, portStr.c_str(),(const addrinfo*) &addressInfo,&hostAddressInfo );
+        int errorCode = resolveClientAddress(_pHost, portStr.c_str(),
+                                             addressInfo, hostAddressInfo);
 
-// If there was an error, throw an exception
-	if(errorCode)
-	{
-    #ifdef _WIN32
-		// Clean up the Windows Sockets DLL
-		WSACleanup();
-		throw Networking::NetworkException(INVALID_SOCKET, errorCode, "Client UDP socket creation failed (getaddrinfo)");
-    #else
-		throw Networking::NetworkException(-1, errorCode, "Client UDP socket creation failed (getaddrinfo)");
-    #endif
-	}
+        // If there was an error, throw an exception
+        if (errorCode) {
+#ifdef _WIN32
+          // Clean up the Windows Sockets DLL
+          WSACleanup();
+          throw Networking::NetworkException(
+              INVALID_SOCKET, errorCode,
+              "Client UDP socket creation failed (getaddrinfo)");
+#else
+          throw Networking::NetworkException(
+              -1, errorCode, "Client UDP socket creation failed (getaddrinfo)");
+#endif
+        }
 
-	// Create the UDP socket
-	connectionSocket = socket(hostAddressInfo->ai_family, hostAddressInfo->ai_socktype,  hostAddressInfo->ai_protocol);
+        // Create the UDP socket
+        connectionSocket =
+            socket(hostAddressInfo->ai_family, hostAddressInfo->ai_socktype,
+                   hostAddressInfo->ai_protocol);
 
-	// If the socket is invalid, throw an exception
-	if(INVALIDSOCKET(connectionSocket))
-	{
-		// Get the error code
-		int socketErrorCode = GETERROR(); // Renamed
+        // If the socket is invalid, throw an exception
+        if (INVALIDSOCKET(connectionSocket)) {
+          // Get the error code
+          int socketErrorCode = GETERROR(); // Renamed
 
-	#ifdef _WIN32
-		// Clean up the Windows Sockets DLL
-		WSACleanup();
-	#endif
-		// Pass the actual failing socket descriptor
-		throw Networking::NetworkException(connectionSocket, socketErrorCode, "Client UDP socket creation failed (socket)");
-	}
-	// Return true if the UDP socket was created successfully
-	return true;
+#ifdef _WIN32
+          // Clean up the Windows Sockets DLL
+          WSACleanup();
+#endif
+          // Pass the actual failing socket descriptor
+          throw Networking::NetworkException(
+              connectionSocket, socketErrorCode,
+              "Client UDP socket creation failed (socket)");
+        }
+        // Return true if the UDP socket was created successfully
+        return true;
 }
 
 bool Networking::Client::CreateClientSocket(PCSTR _pHost, int _pPort)
 {
 	std::string portStr = std::to_string(_pPort);
-	int errorCode = getaddrinfo(_pHost, portStr.c_str(),(const addrinfo*) &addressInfo,&hostAddressInfo );
+        int errorCode = resolveClientAddress(_pHost, portStr.c_str(),
+                                             addressInfo, hostAddressInfo);
 
-	if(errorCode)
-	{
-    #ifdef _WIN32
-		WSACleanup();
-		throw Networking::NetworkException(INVALID_SOCKET, errorCode, "Client socket creation failed (getaddrinfo)");
-    #else
-		throw Networking::NetworkException(-1, errorCode, "Client socket creation failed (getaddrinfo)");
-    #endif
-	}
+        if (errorCode) {
+#ifdef _WIN32
+          WSACleanup();
+          throw Networking::NetworkException(
+              INVALID_SOCKET, errorCode,
+              "Client socket creation failed (getaddrinfo)");
+#else
+          throw Networking::NetworkException(
+              -1, errorCode, "Client socket creation failed (getaddrinfo)");
+#endif
+        }
 
-	connectionSocket = socket(hostAddressInfo->ai_family, hostAddressInfo->ai_socktype,  hostAddressInfo->ai_protocol);
+        connectionSocket =
+            socket(hostAddressInfo->ai_family, hostAddressInfo->ai_socktype,
+                   hostAddressInfo->ai_protocol);
 
-	if(INVALIDSOCKET(connectionSocket))
-	{
-		int socketErrorCode = GETERROR(); // Renamed
-	#ifdef _WIN32
-		WSACleanup();
-	#endif
-        // Pass the actual failing socket descriptor
-		throw Networking::NetworkException(connectionSocket, socketErrorCode, "Client socket creation failed (socket)");
-	}
-	return true;
+        if (INVALIDSOCKET(connectionSocket)) {
+          int socketErrorCode = GETERROR(); // Renamed
+#ifdef _WIN32
+          WSACleanup();
+#endif
+          // Pass the actual failing socket descriptor
+          throw Networking::NetworkException(
+              connectionSocket, socketErrorCode,
+              "Client socket creation failed (socket)");
+        }
+        return true;
 }
 
 
@@ -695,27 +720,30 @@ std::string Networking::Client::GetHostName()
 std::string Networking::Client::GetServerHostName()
 {
 	// Get the address info of the server
-	addrinfo* serverAddressInfo = hostAddressInfo;
+        const auto *serverAddressInfo = hostAddressInfo.get();
 
-	// Get the hostname of the server
-	char hostname[128];
-	if(getnameinfo(serverAddressInfo->ai_addr, serverAddressInfo->ai_addrlen, hostname, sizeof(hostname), NULL, 0, 0) == SOCKET_ERROR)
-	{
-		// Get the error code
-		int errorCode = GETERROR();
+        // Get the hostname of the server
+        char hostname[128];
+        if (getnameinfo(serverAddressInfo->ai_addr,
+                        serverAddressInfo->ai_addrlen, hostname,
+                        sizeof(hostname), NULL, 0, 0) == SOCKET_ERROR) {
+          // Get the error code
+          int errorCode = GETERROR();
 
-		// Close the socket
-		CLOSESOCKET(connectionSocket);
-	#ifdef _WIN32
-		// Clean up the Windows Sockets DLL
-		WSACleanup();
-	#endif
-		// Throw the error code
-		throw Networking::NetworkException(connectionSocket, errorCode, "Client getnameinfo failed for server hostname");
-	}
+          // Close the socket
+          CLOSESOCKET(connectionSocket);
+#ifdef _WIN32
+          // Clean up the Windows Sockets DLL
+          WSACleanup();
+#endif
+          // Throw the error code
+          throw Networking::NetworkException(
+              connectionSocket, errorCode,
+              "Client getnameinfo failed for server hostname");
+        }
 
-	// Return the hostname of the server
-	return hostname;
+        // Return the hostname of the server
+        return hostname;
 }
 
 // Get the local IP address of the client
@@ -765,27 +793,30 @@ std::string Networking::Client::GetLocalIPAddress() {
 std::string Networking::Client::GetRemoteIPAddress()
 {
 	// Get the address info of the server
-	addrinfo* serverAddressInfo = hostAddressInfo;
+        const auto *serverAddressInfo = hostAddressInfo.get();
 
-	// Convert the remote IP address to a string
-	char remoteIP[128];
-	if(inet_ntop(AF_INET, &((sockaddr_in*)serverAddressInfo->ai_addr)->sin_addr, remoteIP, sizeof(remoteIP)) == NULL)
-	{
-		// Get the error code
-		int errorCode = GETERROR();
+        // Convert the remote IP address to a string
+        char remoteIP[128];
+        if (inet_ntop(AF_INET,
+                      &((sockaddr_in *)serverAddressInfo->ai_addr)->sin_addr,
+                      remoteIP, sizeof(remoteIP)) == NULL) {
+          // Get the error code
+          int errorCode = GETERROR();
 
-		// Close the socket
-		CLOSESOCKET(connectionSocket);
-	#ifdef _WIN32
-		// Clean up the Windows Sockets DLL
-		WSACleanup();
-	#endif
-		// Throw the error code
-		throw Networking::NetworkException(connectionSocket, errorCode, "Client inet_ntop failed for remote IP");
-	}
+          // Close the socket
+          CLOSESOCKET(connectionSocket);
+#ifdef _WIN32
+          // Clean up the Windows Sockets DLL
+          WSACleanup();
+#endif
+          // Throw the error code
+          throw Networking::NetworkException(
+              connectionSocket, errorCode,
+              "Client inet_ntop failed for remote IP");
+        }
 
-	// Return the remote IP address of the server
-	return remoteIP;
+        // Return the remote IP address of the server
+        return remoteIP;
 }
 
 // Connects to the server with retry logic.
@@ -809,10 +840,11 @@ bool Networking::Client::connectWithRetry(PCSTR _pHost, int _pPortNumber, int st
             return true;
         } catch (const Networking::NetworkException& e) {
             Logger::getInstance().log(LogLevel::WARN, "Connection attempt " + std::to_string(attempt + 1) + " of " + std::to_string(Networking::kMaxRetries) + " failed: " + e.what());
-            
-            // Cleanup is mostly handled by CreateClientTCPSocket and ConnectClientSocket on error.
-            // Ensure socket is closed if it was created. connectionSocket might be invalid or closed already.
-            // freeaddrinfo(hostAddressInfo) is called by CreateClientTCPSocket on error if hostAddressInfo was populated.
+
+            // Cleanup is mostly handled by CreateClientTCPSocket and
+            // ConnectClientSocket on error. Ensure socket is closed if it was
+            // created. connectionSocket might be invalid or closed already. A
+            // new resolution replaces the previous address list through RAII.
             // WSACleanup() is also called by CreateClientTCPSocket on error.
 
             if (attempt < Networking::kMaxRetries - 1) {
