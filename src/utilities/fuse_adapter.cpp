@@ -3,6 +3,7 @@
 #include "utilities/logger.h"
 #include "utilities/message.h" // For Message, MessageType
 #include "utilities/metrics.h"
+#include "utilities/replica_read.h"
 // Standard C++ headers
 #include <algorithm> // For std::min
 #include <atomic>
@@ -835,10 +836,6 @@ int simpli_open(const char *path, struct fuse_file_info *fi) {
               std::to_string(res_msg._ErrorCode) + " for " + path_str);
       return -res_msg._ErrorCode;
     }
-    // fi->fh is typically set by FUSE kernel module if not set by us and if
-    // open is successful. If we needed to set it (e.g. fi->fh =
-    // some_custom_handle;), this is where it would be. For now, we rely on
-    // FUSE's default fi->fh. If it's 0, that's problematic for map key.
 
     Logger::getInstance().log(
         LogLevel::DEBUG,
@@ -892,74 +889,41 @@ int simpli_open(const char *path, struct fuse_file_info *fi) {
       return -ENOENT; // Or ENODATA if more appropriate
     }
 
-    std::string first_node_addr_str;
-    std::istringstream iss_nodes(loc_res_msg._Data);
-    std::getline(iss_nodes, first_node_addr_str, ','); // Get the first address
-
-    if (first_node_addr_str.empty()) {
-      Logger::getInstance().log(LogLevel::ERROR,
-                                getCurrentTimestamp() +
-                                    " [FUSE_ADAPTER] simpli_open: Parsed empty "
-                                    "first node address for " +
-                                    path_str);
+    // Reads go through the metaserver, which verifies the file CID. A
+    // reachable secondary can satisfy the open without becoming a writer.
+    const bool readOnly = (fi->flags & (O_ACCMODE | O_TRUNC)) == O_RDONLY;
+    std::istringstream locations(loc_res_msg._Data);
+    std::string address;
+    std::unique_ptr<Networking::Client> client;
+    while (std::getline(locations, address, ',')) {
+      if (const auto endpoint = simplidfs::parseReplicaEndpoint(address)) {
+        try {
+          client = std::make_unique<Networking::Client>(endpoint->first.c_str(),
+                                                        endpoint->second);
+          break;
+        } catch (const std::exception &e) {
+          Logger::getInstance().log(
+              LogLevel::WARN, "[FUSE_ADAPTER] simpli_open: " + address +
+                                  " failed for " + path_str + ": " + e.what());
+        }
+      }
+      if (!readOnly)
+        break;
+    }
+    if (!client)
       return -EIO;
-    }
 
-    std::string node_ip;
-    int node_port;
-    if (!parse_ip_port(first_node_addr_str, node_ip, node_port)) {
-      Logger::getInstance().log(
-          LogLevel::ERROR,
-          getCurrentTimestamp() +
-              " [FUSE_ADAPTER] simpli_open: Failed to parse node address '" +
-              first_node_addr_str + "' for " + path_str);
-      return -EIO;
-    }
-
-    Logger::getInstance().log(LogLevel::INFO,
-                              getCurrentTimestamp() +
-                                  " [FUSE_ADAPTER] simpli_open: Attempting to "
-                                  "connect to storage node " +
-                                  node_ip + ":" + std::to_string(node_port) +
-                                  " for file " + path_str);
-    Networking::Client *storage_node_client = new Networking::Client();
-    if (!storage_node_client->InitClientSocket() ||
-        !storage_node_client->CreateClientTCPSocket(node_ip.c_str(),
-                                                    node_port) ||
-        !storage_node_client->ConnectClientSocket()) {
-      Logger::getInstance().log(LogLevel::ERROR,
-                                getCurrentTimestamp() +
-                                    " [FUSE_ADAPTER] simpli_open: Failed to "
-                                    "connect to storage node " +
-                                    node_ip + ":" + std::to_string(node_port) +
-                                    " for " + path_str);
-      delete storage_node_client;
-      return -EHOSTUNREACH; // Or EIO
-    }
-
-    Logger::getInstance().log(LogLevel::INFO,
-                              getCurrentTimestamp() +
-                                  " [FUSE_ADAPTER] simpli_open: Successfully "
-                                  "connected to storage node " +
-                                  node_ip + ":" + std::to_string(node_port));
-
-    // Assign a unique file handle and store the connection
-    fi->fh = g_next_fh.fetch_add(1, std::memory_order_relaxed);
-
-    StorageNodeClient snc;
-    snc.client = storage_node_client;
-    snc.path = path_str;
-
+    const auto handle = g_next_fh.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> storage_lock(
         data->active_storage_clients_mutex);
-    data->active_storage_clients[fi->fh] = snc;
-
-    Logger::getInstance().log(
-        LogLevel::DEBUG,
-        getCurrentTimestamp() +
-            " [FUSE_ADAPTER] simpli_open: Successfully opened " + path_str +
-            " and connected to storage node.");
-    return 0; // Success
+    if (!data->active_storage_clients
+             .emplace(handle, StorageNodeClient{client.get(), path_str})
+             .second)
+      return -EIO;
+    // simpli_release owns the connection only after successful insertion.
+    client.release();
+    fi->fh = handle;
+    return 0;
   } catch (const std::exception &e) {
     Logger::getInstance().log(
         LogLevel::ERROR, getCurrentTimestamp() +

@@ -21,7 +21,32 @@ register nodes, send heartbeats and run dead-node checks concurrently.
 The test is compiled into `SimpliDFSTests` and runs with the rest of the
 unit tests via CTest.
 
+## Mounted read failover after restart
 
+Run this opt-in test from the source root on Linux with Python 3, FUSE 3,
+access to /dev/fuse, iproute2 and unprivileged user namespaces enabled.
+The runner uses util-linux unshare to isolate processes, networking and
+mounts. It copies the binaries into a private tmpfs and uses a new disposable
+cluster key for each run. The same key is reused at restart.
+
+```bash
+cmake --build build --target metaserver node simpli_fuse_adapter
+python3 tests/fuse_sync_recovery/run.py build --checkpoint
+```
+
+The test mounts three nodes, saves a binary file, overwrites it with different
+bytes of the same length and calls fsync. With `--checkpoint`, it waits for the
+metadata content ID and all three node snapshots to change before killing the
+primary and the remaining processes. It restarts the metaserver and two nodes
+on a fresh mount. Read-only opens must return the new bytes and EOF, including
+with just the last replica left. Write-only and read-write opens must fail
+while the first endpoint is down. With no replicas, a read-only open must fail.
+
+To test the stronger durability requirement, run the same command **without**
+`--checkpoint`. This intentionally fails if a crash just after fsync recovers
+the old bytes. The current adapter acknowledges fsync without a persistence
+request. The periodic-save control cannot establish durability, power-loss
+safety, key recovery or repair.
 
 ## Fuzz Testing
 
