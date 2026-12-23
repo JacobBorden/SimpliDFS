@@ -1,7 +1,7 @@
 """Exercise mounted read failover after losing the primary and restarting.
 
-Use --checkpoint for the read-only failover regression. Without it, test
-whether fsync alone protects the acknowledged overwrite across process loss.
+By default require successful fsync and exact recovery. Use --checkpoint
+to test periodic saves or --expect-unsupported to test explicit sync errors.
 """
 
 import argparse
@@ -113,7 +113,20 @@ def expect_unavailable(path, flags):
         raise RuntimeError(f"unexpected open with flags={flags}")
 
 
-def exercise(checkpoint):
+def expect_sync_unsupported(fd):
+    # A missing callback can make the kernel silently accept later requests.
+    for sync in (os.fsync, os.fdatasync, os.fsync, os.fdatasync):
+        try:
+            sync(fd)
+        except OSError as exc:
+            if exc.errno != errno.EOPNOTSUPP:
+                raise
+            print(f"PASS {sync.__name__} returned EOPNOTSUPP")
+        else:
+            raise RuntimeError(f"{sync.__name__} falsely reported success")
+
+
+def exercise(checkpoint, expect_unsupported):
     cluster = Cluster()
     try:
         path = cluster.start()
@@ -125,9 +138,12 @@ def exercise(checkpoint):
         with path.open("r+b", buffering=0) as file:
             if file.write(WRITE) != len(WRITE):
                 raise RuntimeError("short write")
-            os.fsync(file.fileno())
-            synced = time.monotonic()
-            print("fsync returned success")
+            if expect_unsupported:
+                expect_sync_unsupported(file.fileno())
+            elif not checkpoint:
+                os.fsync(file.fileno())
+                print("fsync returned success")
+            finished = time.monotonic()
 
         if checkpoint:
             def updated():
@@ -137,13 +153,13 @@ def exercise(checkpoint):
 
             cluster.wait("updated checkpoints", updated, 45)
         cluster.stop(primary, "meta", *order[1:], "adapter")
-        print(f"Stopped primary and cluster {time.monotonic() - synced:.3f}s after fsync")
+        print(f"Stopped primary and cluster {time.monotonic() - finished:.3f}s after final operation")
         saved = snapshots()
         if not saved or saved[0] != order:
             raise RuntimeError("missing or inconsistent replica list after process loss")
         print("Checkpoint CID changed:", saved[1] != cid)
         print("Updated node checkpoints:", sum(a != b for a, b in zip(states, saved[2])))
-        print("Expected", len(WRITE), hashlib.sha256(WRITE).hexdigest())
+        print("Overwrite", len(WRITE), hashlib.sha256(WRITE).hexdigest())
         path = cluster.start(missing=primary)
         expect_unavailable(path, os.O_RDWR)
         expect_unavailable(path, os.O_WRONLY)
@@ -151,14 +167,17 @@ def exercise(checkpoint):
             actual = file.read(len(WRITE) + 1)
             eof = file.read(1)
         print("Recovered", len(actual), hashlib.sha256(actual).hexdigest())
-        if actual != WRITE or eof:
+        if expect_unsupported and actual == SEED and not eof:
+            print("Recovered prior checkpoint after refused sync. Overwrite lost.")
+        elif actual != WRITE or eof:
             raise RuntimeError("stale seed returned" if actual == SEED else "incorrect bytes or EOF")
-        print("PASS exact readback and EOF with primary absent")
+        else:
+            print("PASS exact overwrite and EOF with primary absent")
         # A new open must skip two failed endpoints. The last live node
         # remains a read candidate only.
         cluster.stop(order[1])
         expect_unavailable(path, os.O_WRONLY)
-        if path.read_bytes() != WRITE:
+        if path.read_bytes() != actual:
             raise RuntimeError("last replica readback failed")
         print("PASS read-only reopen with just the last replica")
         cluster.stop(order[2])
@@ -170,8 +189,11 @@ def exercise(checkpoint):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
-    parser.add_argument("--checkpoint", action="store_true",
-                        help="control only: wait for periodic saves before the crash")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--checkpoint", action="store_true",
+                       help="skip sync and wait for periodic saves before the crash")
+    modes.add_argument("--expect-unsupported", action="store_true",
+                       help="require sync refusal and report which version survives")
     args = parser.parse_args()
     # Namespace exit releases both FUSE mounts and the private /tmp, even if
     # a FUSE operation hangs. No test data or adapter logs go to the host.
@@ -192,6 +214,8 @@ def main():
                    "bash", "-c", script, "recovery", str(policy.fileno())]
         if args.checkpoint:
             command.append("--checkpoint")
+        if args.expect_unsupported:
+            command.append("--expect-unsupported")
         result = subprocess.run(command, cwd=args.build, stdin=program,
                                 pass_fds=(policy.fileno(),), timeout=130)
         sys.exit(result.returncode)
@@ -201,6 +225,6 @@ if __name__ == "__main__":
     if sys.argv[0] == "-":
         if os.getpid() != 1 or socket.if_nameindex() != [(1, "lo")]:
             raise RuntimeError("expected a private PID and loopback namespace")
-        exercise("--checkpoint" in sys.argv)
+        exercise("--checkpoint" in sys.argv, "--expect-unsupported" in sys.argv)
     else:
         main()

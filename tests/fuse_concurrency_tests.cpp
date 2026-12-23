@@ -1,16 +1,17 @@
 #include "fuse_concurrency_tests.hpp"
-#include "fuse_read_diagnostics.hpp"
 #include "fuse_concurrency_test_utils.hpp"
+#include "fuse_read_diagnostics.hpp"
 #include <algorithm> // For std::sort
 #include <array>
-#include <chrono>    // For timestamps
+#include <cerrno>
+#include <chrono> // For timestamps
 #include <condition_variable>
 #include <cstdio>  // For std::remove
 #include <cstdlib> // For getenv()
-#include <fcntl.h> // For open()
 #include <fstream>
 #include <iomanip> // For std::put_time
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <numeric>  // For std::iota
 #include <sodium.h> // For SHA-256 hashing
@@ -803,10 +804,19 @@ bool run_append_test() {
             << " TID: " << std::this_thread::get_id()
             << "] AppendTest: All appender threads finished." << std::endl;
 
-  int fd_sync = ::open(FULL_APPEND_TEST_FILE_PATH.c_str(), O_WRONLY);
-  if (fd_sync >= 0) {
-    ::fsync(fd_sync);
-    ::close(fd_sync);
+  {
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(
+        std::fopen(FULL_APPEND_TEST_FILE_PATH.c_str(), "r+"), &std::fclose);
+    if (!file) {
+      std::perror("AppendTest reopen for sync");
+      return false;
+    }
+    const int fd = ::fileno(file.get());
+    if (::fsync(fd) != -1 || errno != EOPNOTSUPP || ::fdatasync(fd) != -1 ||
+        errno != EOPNOTSUPP) {
+      std::cerr << "AppendTest expected EOPNOTSUPP for fsync and fdatasync\n";
+      return false;
+    }
   }
 
   // --- Verification Phase ---

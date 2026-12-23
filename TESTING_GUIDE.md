@@ -31,22 +31,34 @@ cluster key for each run. The same key is reused at restart.
 
 ```bash
 cmake --build build --target metaserver node simpli_fuse_adapter
+python3 tests/fuse_sync_recovery/run.py build --expect-unsupported
 python3 tests/fuse_sync_recovery/run.py build --checkpoint
 ```
 
-The test mounts three nodes, saves a binary file, overwrites it with different
-bytes of the same length and calls fsync. With `--checkpoint`, it waits for the
-metadata content ID and all three node snapshots to change before killing the
-primary and the remaining processes. It restarts the metaserver and two nodes
-on a fresh mount. Read-only opens must return the new bytes and EOF, including
-with just the last replica left. Write-only and read-write opens must fail
-while the first endpoint is down. With no replicas, a read-only open must fail.
+A successful write confirms the metaserver reply. Replica copies are best
+effort and periodic snapshots may still contain older data. The adapter
+returns `EOPNOTSUPP` for file `fsync` and `fdatasync` until a request can
+confirm persistence of both the metadata and the recoverable file contents.
+Applications must treat this error as a failed sync.
 
-To test the stronger durability requirement, run the same command **without**
-`--checkpoint`. This intentionally fails if a crash just after fsync recovers
-the old bytes. The current adapter acknowledges fsync without a persistence
-request. The periodic-save control cannot establish durability, power-loss
-safety, key recovery or repair.
+Both modes save a binary seed on three nodes, overwrite it with different
+bytes of the same length, kill the primary and remaining processes, then
+restart on a fresh mount with only the other two nodes.
+
+- `--expect-unsupported` requires repeated calls to both sync operations on
+  the writing descriptor to fail with `EOPNOTSUPP`. After immediate process
+  loss the test reports whether the seed or overwrite survived. Only an
+  exact version with correct EOF is allowed. Losing the overwrite after a
+  refused sync demonstrates why a write reply cannot guarantee recovery.
+- `--checkpoint` skips sync and waits for the metadata content ID and all
+  three snapshots to change. Read-only opens must return the overwrite
+  and EOF, including with just the last replica left. Write-capable opens
+  must fail without the primary. With no replicas, read-only opens must fail.
+
+Run without either flag for the strict durability gate. It requires successful
+`fsync` followed by exact recovery of the overwrite after immediate process
+loss. It currently fails at sync. Neither control proves power-loss safety,
+key recovery or repair.
 
 ## Fuzz Testing
 

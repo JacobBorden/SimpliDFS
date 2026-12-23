@@ -1770,6 +1770,7 @@ int simpli_fsync(const char *path, int datasync, struct fuse_file_info *fi) {
   (void)datasync;
   (void)fi;
   (void)path;
-  // Writes already wait for a metaserver reply. There is no durability RPC.
-  return 0;
+  // Neither data nor metadata persistence is confirmed by a write reply.
+  // FUSE treats ENOSYS as success, including on subsequent sync requests.
+  return -EOPNOTSUPP;
 }
