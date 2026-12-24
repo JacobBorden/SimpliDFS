@@ -169,6 +169,9 @@ public:
   bool snapshotExportCar(const std::string &name,
                          const std::string &carPath) const;
 
+  /// Thread-safe. Replace a regular checkpoint in a private, stable directory.
+  /// True requires a synced file and parent directory. On failure after rename,
+  /// the complete new checkpoint may already be visible.
   bool saveState(const std::string &path) const;
   bool loadState(const std::string &path);
 

@@ -21,6 +21,25 @@ register nodes, send heartbeats and run dead-node checks concurrently.
 The test is compiled into `SimpliDFSTests` and runs with the rest of the
 unit tests via CTest.
 
+## Node checkpoint replacement
+
+Run `ctest --test-dir build -R 'NodeCheckpointTest|SaveLoadState' --output-on-failure`
+on Linux. A child with an eight-byte file size limit forces a partial write.
+The save must fail, leave the previous YAML readable and allow a later retry.
+A successful replacement must preserve binary data and attributes while an
+existing reader still sees the complete previous file.
+
+Use a regular checkpoint file in a private, stable directory. The node writes
+a new owner-only file alongside it, syncs and closes the file, renames it over
+the checkpoint and syncs the directory. This requires space for both versions
+and replaces the inode, so existing permissions and hard links do not carry
+over. Symlink targets are rejected. Failure after rename leaves the new
+version visible with persistence unconfirmed. Abrupt termination before
+rename can leave an unused temporary file.
+
+The node daemon does not act on a failed save. This local result cannot
+confirm the metadata version, other replicas or a client write.
+
 ## Mounted read failover after restart
 
 Run this opt-in test from the source root on Linux with Python 3, FUSE 3,

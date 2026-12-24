@@ -4,12 +4,19 @@
 #include "utilities/logger.h"
 #include <algorithm>
 #include <cerrno>
+#include <csignal>
 #include <cstddef> // For std::byte
 #include <cstdio>  // For std::remove
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
+#include <iterator>
 #include <stdexcept> // For std::runtime_error
 #include <string>    // For std::to_string in TearDown
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 // Helper to convert vector<unsigned char> to string (for comparing nonce
@@ -375,3 +382,95 @@ TEST_F(FileSystemTestFix, SaveLoadState) {
   EXPECT_EQ(other.readFile(filename), "hello");
   std::remove("fs_state.yaml");
 }
+
+namespace {
+class NodeCheckpointTest : public FileSystemTestFix {
+protected:
+  std::filesystem::path directory;
+  std::string path;
+
+  void SetUp() override {
+    FileSystemTestFix::SetUp();
+    char name[] = "checkpoint-XXXXXX";
+    ASSERT_NE(::mkdtemp(name), nullptr);
+    directory = name;
+    path = (directory / "state.yaml").string();
+    ASSERT_TRUE(fs.createFile("data"));
+    ASSERT_TRUE(fs.writeFile("data", "seed"));
+    ASSERT_TRUE(fs.saveState(path));
+  }
+
+  void TearDown() override {
+    if (!directory.empty())
+      std::filesystem::remove_all(directory);
+    FileSystemTestFix::TearDown();
+  }
+
+  void expectOnlyCheckpoint() const {
+    std::filesystem::directory_iterator entries(directory);
+    EXPECT_EQ(std::distance(entries, std::filesystem::directory_iterator{}), 1);
+    EXPECT_TRUE(std::filesystem::is_regular_file(path));
+  }
+};
+
+TEST_F(NodeCheckpointTest, ReplacesWholeFileAndRestoresBinaryAttributes) {
+  std::ifstream reader(path);
+  ASSERT_TRUE(reader);
+  std::ifstream seed(path);
+  const std::string original(std::istreambuf_iterator<char>(seed), {});
+  const std::string bytes("new\0\xff", 5);
+  ASSERT_TRUE(fs.writeFile("data", bytes));
+  fs.setXattr("data", "user.test", bytes);
+  ASSERT_TRUE(fs.saveState(path));
+  expectOnlyCheckpoint();
+
+  // An already open reader must still see the intact previous generation.
+  std::ifstream reopened(path);
+  const std::string previous(std::istreambuf_iterator<char>(reader), {});
+  const std::string current(std::istreambuf_iterator<char>(reopened), {});
+  EXPECT_EQ(previous, original);
+  EXPECT_NE(previous, current);
+  FileSystem restored;
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_EQ(restored.readFile("data"), bytes);
+  EXPECT_EQ(restored.getXattr("data", "user.test"), bytes);
+  EXPECT_EQ(restored.getXattr("data", "user.cid"),
+            fs.getXattr("data", "user.cid"));
+}
+
+TEST_F(NodeCheckpointTest, ShortWritePreservesPreviousGeneration) {
+  ASSERT_TRUE(fs.writeFile("data", "replacement"));
+  // Restrict just the child. The first write can transfer eight bytes, then
+  // the kernel rejects further bytes with EFBIG.
+  EXPECT_EXIT(
+      {
+        const auto limit = (rlimit{8, 8});
+        if (std::signal(SIGXFSZ, SIG_IGN) == SIG_ERR ||
+            ::setrlimit(RLIMIT_FSIZE, &limit) != 0)
+          ::_exit(2);
+        ::_exit(fs.saveState(path) ? 1 : 0);
+      },
+      ::testing::ExitedWithCode(0), "");
+  expectOnlyCheckpoint();
+  FileSystem restored;
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_EQ(restored.readFile("data"), "seed");
+  ASSERT_TRUE(fs.saveState(path));
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_EQ(restored.readFile("data"), "replacement");
+}
+
+TEST_F(NodeCheckpointTest, RejectsInvalidTargetsWithoutFollowingLinks) {
+  ASSERT_TRUE(fs.writeFile("data", "replacement"));
+  const auto link = directory / "link";
+  std::filesystem::create_symlink("state.yaml", link);
+  EXPECT_FALSE(fs.saveState(link.string()));
+  EXPECT_TRUE(std::filesystem::is_symlink(link));
+  EXPECT_FALSE(fs.saveState(directory.string()));
+  EXPECT_FALSE(fs.saveState((directory / "missing/state").string()));
+  EXPECT_FALSE(fs.saveState(path + '\0' + "suffix"));
+  FileSystem restored;
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_EQ(restored.readFile("data"), "seed");
+}
+} // namespace
