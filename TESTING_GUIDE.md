@@ -37,8 +37,22 @@ over. Symlink targets are rejected. Failure after rename leaves the new
 version visible with persistence unconfirmed. Abrupt termination before
 rename can leave an unused temporary file.
 
-The node daemon does not act on a failed save. This local result cannot
-confirm the metadata version, other replicas or a client write.
+The node logs a failed periodic save to stderr and the node log and retries
+at the next 30-second interval. SIGTERM and SIGINT request one final save
+after any active save finishes. A failed final save reports an error and
+exits with status 1, even if rename already made the new file visible. A
+successful final save exits with status 0 despite earlier periodic errors.
+This status covers the local checkpoint only. It does not drain incoming
+requests or confirm the metadata version, other replicas or a client write.
+
+Run the daemon regression on Linux with Python 3, iproute2 and user
+namespaces enabled. It uses a temporary directory and key, a private
+loopback network and no metaserver. Allow two checkpoint intervals.
+
+```bash
+cmake --build build --target node
+unshare -Urnmpf --mount-proc --kill-child python3 tests/node_checkpoint_status.py build/node
+```
 
 ## Mounted read failover after restart
 

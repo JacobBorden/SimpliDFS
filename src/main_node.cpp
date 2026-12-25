@@ -39,7 +39,9 @@ static RuntimeOptions loadRuntimeOptions() {
 }
 
 std::atomic<bool> g_running(true);
-const int SAVE_INTERVAL_SECONDS = 30;
+static_assert(std::atomic<bool>::is_always_lock_free,
+              "The signal handler requires a lock-free stop flag");
+constexpr auto SaveInterval = std::chrono::seconds(30);
 
 void handle_signal(int) { g_running = false; }
 
@@ -178,27 +180,32 @@ int main(int argc, char *argv[]) {
                               "Node " + nodeName +
                                   " registration attempt completed.");
 
-    std::thread state_thread([&]() {
-      while (g_running.load()) {
-        std::this_thread::sleep_for(
-            std::chrono::seconds(SAVE_INTERVAL_SECONDS));
-        node.saveState(statePath);
+    // One writer owns both periodic and final saves for the lifetime of node.
+    auto checkpoint = [&](const char *phase) {
+      try {
+        if (node.saveState(statePath))
+          return true;
+      } catch (...) {
+        // Serialization can throw. Never include file data in diagnostics.
       }
-      node.saveState(statePath);
-    });
-    state_thread.detach();
+      const auto message = "Node " + nodeName + " " + phase +
+                           " checkpoint failed at " + statePath;
+      // The log may be on the same failing filesystem.
+      std::cerr << message << std::endl;
+      Logger::getInstance().log(LogLevel::ERROR, message);
+      return false;
+    };
 
-    Logger::getInstance().log(LogLevel::INFO,
-                              "Node " + nodeName +
-                                  " running. Main thread entering idle loop.");
+    auto nextSave = std::chrono::steady_clock::now() + SaveInterval;
     while (g_running.load()) {
-      std::this_thread::sleep_for(std::chrono::seconds(60));
-      Logger::getInstance().log(LogLevel::DEBUG,
-                                "Node " + nodeName +
-                                    " main thread periodic wake up.");
+      if (std::chrono::steady_clock::now() >= nextSave) {
+        checkpoint("periodic");
+        nextSave = std::chrono::steady_clock::now() + SaveInterval;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
-    node.saveState(statePath);
-
+    if (!checkpoint("final"))
+      return 1;
   } catch (const std::exception &e) {
     Logger::getInstance().log(LogLevel::FATAL, "Unhandled exception in node " +
                                                    nodeName + ": " +
@@ -211,8 +218,7 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
-  Logger::getInstance().log(
-      LogLevel::INFO, "Node " + nodeName +
-                          " shutting down (unexpectedly reached end of main).");
+  Logger::getInstance().log(LogLevel::INFO,
+                            "Node " + nodeName + " shutting down.");
   return 0;
 }
