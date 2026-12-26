@@ -87,7 +87,8 @@ private:
   std::unordered_map<std::string, uint32_t> fileModes;
   std::unordered_map<std::string, uint64_t> fileSizes;
   std::unordered_map<std::string, std::string> fileHashes;
-  std::atomic<bool> metadata_is_dirty_{false};
+  enum class SaveState { Clean, Dirty, Saving };
+  std::atomic<SaveState> saveState_{SaveState::Clean};
   std::string merkleRoot_;
   int lastAppliedIndex_{0};
 
@@ -362,11 +363,11 @@ public:
   // getFileNodes is defined below, so its separate declaration was removed.
 
   // --- Methods for asynchronous saving dirty flag ---
-  void markDirty() { metadata_is_dirty_ = true; }
+  void markDirty() { saveState_ = SaveState::Dirty; }
 
-  bool isDirty() const { return metadata_is_dirty_.load(); }
+  bool isDirty() const { return saveState_.load() != SaveState::Clean; }
 
-  void clearDirty() { metadata_is_dirty_ = false; }
+  void clearDirty() { saveState_ = SaveState::Clean; }
 
   /**
    * @brief Get the cached health state of a node.
@@ -447,54 +448,13 @@ public:
    * The `fileMetadata` file now includes file hash, mode and size in addition
    * to the list of nodes. Each line has the format:
    * `filename|hash|mode|size|node1,node2,...`
+   * Thread-safe. Stage both files under the metadata lock, then replace
+   * each atomically, registry first. A failure can leave a newer registry.
+   * @throws std::runtime_error on checkpoint I/O failure. Failed saves
+   * and concurrent dirty marks remain pending for the next interval.
    */
   void saveMetadata(const std::string &fileMetadataPath,
-                    const std::string &nodeRegistryPath) {
-    std::lock_guard<std::mutex> lock(metadataMutex);
-
-    // Save file metadata along with mode and size
-    std::ofstream fm_ofs(fileMetadataPath);
-    if (fm_ofs.is_open()) {
-      for (const auto &entry : fileMetadata) {
-        const std::string &filename = entry.first;
-        uint32_t mode = fileModes.count(filename) ? fileModes.at(filename) : 0;
-        uint64_t size = fileSizes.count(filename) ? fileSizes.at(filename) : 0;
-        std::string hash =
-            fileHashes.count(filename) ? fileHashes.at(filename) : "";
-
-        fm_ofs << filename << METADATA_SEPARATOR << hash << METADATA_SEPARATOR
-               << mode << METADATA_SEPARATOR << size << METADATA_SEPARATOR;
-
-        for (size_t i = 0; i < entry.second.size(); ++i) {
-          fm_ofs << entry.second[i]
-                 << (i == entry.second.size() - 1
-                         ? ""
-                         : std::string(1, NODE_LIST_SEPARATOR));
-        }
-        fm_ofs << std::endl;
-      }
-      fm_ofs.close();
-    } else {
-      std::cerr << "Error: Could not open " << fileMetadataPath
-                << " for writing." << std::endl;
-    }
-
-    // Save registeredNodes
-    std::ofstream nr_ofs(nodeRegistryPath);
-    if (nr_ofs.is_open()) {
-      for (const auto &entry : registeredNodes) {
-        nr_ofs << entry.first << METADATA_SEPARATOR // nodeID
-               << entry.second.nodeAddress << METADATA_SEPARATOR
-               << entry.second.registrationTime << METADATA_SEPARATOR
-               << entry.second.lastHeartbeat << METADATA_SEPARATOR
-               << entry.second.isAlive << std::endl;
-      }
-      nr_ofs.close();
-    } else {
-      std::cerr << "Error: Could not open " << nodeRegistryPath
-                << " for writing." << std::endl;
-    }
-  }
+                    const std::string &nodeRegistryPath);
 
   /**
    * @brief Loads the state of `fileMetadata`, `fileModes`, `fileSizes` and

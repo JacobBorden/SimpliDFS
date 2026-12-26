@@ -99,8 +99,6 @@ void persistence_thread_function() {
       try {
         metadataManager.saveMetadata(simplidfs::fileMetadataPath(),
                                      simplidfs::nodeRegistryPath());
-        metadataManager
-            .clearDirty(); // Clear dirty flag only after successful save
         Logger::getInstance().log(
             LogLevel::INFO, "[PersistenceThread] Metadata successfully saved.");
       } catch (const std::exception &e) {
@@ -349,13 +347,13 @@ int main(int argc, char *argv[]) {
     try {
       metadataManager.saveMetadata(simplidfs::fileMetadataPath(),
                                    simplidfs::nodeRegistryPath());
-      metadataManager.clearDirty();
       Logger::getInstance().log(LogLevel::INFO,
                                 "Main: Final metadata save successful.");
     } catch (const std::exception &e) {
       Logger::getInstance().log(LogLevel::ERROR,
                                 "Main: Exception during final metadata save: " +
                                     std::string(e.what()));
+      return 1;
     }
   }
 

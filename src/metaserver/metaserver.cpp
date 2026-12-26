@@ -5,6 +5,7 @@
 #include "metaserver/metaserver.h"
 #include "blake3.h"
 #include "utilities/blockio.hpp"
+#include "utilities/checkpoint.hpp"
 #include "utilities/chunk_store.hpp"
 #include "utilities/cid_utils.hpp"
 #include "utilities/client.h"
@@ -21,6 +22,7 @@
 #include <cerrno>    // For ENOENT, EACCES etc.
 #include <chrono>
 #include <fcntl.h> // For open flags like O_RDONLY, O_WRONLY
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -1057,9 +1059,58 @@ bool MetadataManager::applySnapshotDelta(const std::string &nodeIdentifier,
   return changed;
 }
 
-// saveMetadata and loadMetadata now persist fileModes and fileSizes alongside
-// fileMetadata and registeredNodes. Their definitions reside in the header
-// file.
+void MetadataManager::saveMetadata(const std::string &fileMetadataPath,
+                                   const std::string &nodeRegistryPath) {
+  std::lock_guard<std::mutex> lock(metadataMutex);
+  saveState_ = SaveState::Saving;
+  try {
+    namespace fs = std::filesystem;
+    if (fs::weakly_canonical(fs::absolute(fileMetadataPath)) ==
+        fs::weakly_canonical(fs::absolute(nodeRegistryPath)))
+      throw std::runtime_error("Metadata and registry need distinct paths");
+
+    std::ostringstream files;
+    files.exceptions(std::ios::badbit | std::ios::failbit);
+    for (const auto &[name, nodes] : fileMetadata) {
+      files << name << METADATA_SEPARATOR;
+      if (const auto hash = fileHashes.find(name); hash != fileHashes.end())
+        files << hash->second;
+      files << METADATA_SEPARATOR
+            << (fileModes.count(name) ? fileModes.at(name) : 0)
+            << METADATA_SEPARATOR
+            << (fileSizes.count(name) ? fileSizes.at(name) : 0)
+            << METADATA_SEPARATOR;
+      for (size_t i = 0; i < nodes.size(); ++i) {
+        if (i != 0)
+          files << NODE_LIST_SEPARATOR;
+        files << nodes[i];
+      }
+      files << '\n';
+    }
+    simplidfs::detail::StagedCheckpoint metadata(fileMetadataPath, files.str());
+    if (!metadata.ready())
+      throw std::runtime_error("Could not stage file metadata");
+
+    std::ostringstream nodes;
+    nodes.exceptions(std::ios::badbit | std::ios::failbit);
+    for (const auto &[id, info] : registeredNodes)
+      nodes << id << METADATA_SEPARATOR << info.nodeAddress
+            << METADATA_SEPARATOR << info.registrationTime << METADATA_SEPARATOR
+            << info.lastHeartbeat << METADATA_SEPARATOR << info.isAlive << '\n';
+    simplidfs::detail::StagedCheckpoint registry(nodeRegistryPath, nodes.str());
+    if (!registry.publish())
+      throw std::runtime_error("Could not persist node registry");
+    if (!metadata.publish())
+      throw std::runtime_error("Could not publish file metadata");
+
+    // markDirty can run outside metadataMutex. Retain any such notification.
+    auto expected = SaveState::Saving;
+    saveState_.compare_exchange_strong(expected, SaveState::Clean);
+  } catch (...) {
+    markDirty();
+    throw;
+  }
+}
 
 // --- HandleClientConnection Update ---
 

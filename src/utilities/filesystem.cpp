@@ -1,6 +1,7 @@
 #include "utilities/filesystem.h"
 #include "utilities/audit_log.hpp"
 #include "utilities/blockio.hpp" // Already in .h, but good for explicitness or if .h changes
+#include "utilities/checkpoint.hpp"
 #include "utilities/chunk_store.hpp"
 #include "utilities/cid_utils.hpp" // For digest_to_cid, though BlockIO handles it internally
 #include "utilities/key_manager.hpp"
@@ -11,19 +12,14 @@
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm> // For std::copy, std::transform
-#include <cerrno>
 #include <cstddef> // For std::byte
 #include <cstdio>
 #include <cstdlib>
-#include <fcntl.h>
-#include <filesystem>
 #include <fstream>  // For file output
 #include <iterator> // For std::back_inserter
 #include <map>
 #include <stdexcept> // For std::runtime_error
 #include <string>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -571,68 +567,6 @@ bool FileSystem::snapshotExportCar(const std::string &name,
   return write_car_file(orderedChunks, rootCid, carPath);
 }
 
-namespace {
-class CheckpointFd {
-public:
-  explicit CheckpointFd(int fd) : fd_(fd) {}
-  CheckpointFd(const CheckpointFd &) = delete;
-  CheckpointFd &operator=(const CheckpointFd &) = delete;
-  ~CheckpointFd() {
-    if (fd_ >= 0)
-      ::close(fd_);
-  }
-
-  int get() const { return fd_; }
-  bool close() { return ::close(std::exchange(fd_, -1)) == 0; }
-
-private:
-  int fd_;
-};
-
-bool publishCheckpoint(const std::string &path, const YAML::Emitter &yaml) {
-  if (!yaml.good() || path.empty() || path.find('\0') != std::string::npos)
-    return false;
-
-  auto parent = std::filesystem::path(path).parent_path();
-  CheckpointFd directory(::open(parent.empty() ? "." : parent.c_str(),
-                                O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-  if (directory.get() < 0)
-    return false;
-
-  // Replacing a symlink would silently disconnect the configured state file.
-  struct stat target{};
-  if (::lstat(path.c_str(), &target) == 0) {
-    if (!S_ISREG(target.st_mode) || ::access(path.c_str(), W_OK) != 0)
-      return false;
-  } else if (errno != ENOENT) {
-    return false;
-  }
-
-  std::string temporary = path + ".tmp.XXXXXX";
-  CheckpointFd file(::mkostemp(temporary.data(), O_CLOEXEC));
-  if (file.get() < 0)
-    return false;
-
-  size_t offset = 0;
-  while (offset < yaml.size()) {
-    const auto n =
-        ::write(file.get(), yaml.c_str() + offset, yaml.size() - offset);
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n <= 0)
-      break;
-    offset += static_cast<size_t>(n);
-  }
-  if (offset != yaml.size() || ::fsync(file.get()) != 0 || !file.close() ||
-      ::rename(temporary.c_str(), path.c_str()) != 0) {
-    ::unlink(temporary.c_str());
-    return false;
-  }
-  // A failed directory sync leaves the replacement visible but unconfirmed.
-  return ::fsync(directory.get()) == 0;
-}
-} // namespace
-
 bool FileSystem::saveState(const std::string &path) const {
   std::lock_guard<std::mutex> lock(_Mutex);
   YAML::Node root;
@@ -653,7 +587,10 @@ bool FileSystem::saveState(const std::string &path) const {
   }
   YAML::Emitter yaml;
   yaml << root;
-  return publishCheckpoint(path, yaml);
+  if (!yaml.good())
+    return false;
+  return simplidfs::detail::StagedCheckpoint(path, {yaml.c_str(), yaml.size()})
+      .publish();
 }
 
 bool FileSystem::loadState(const std::string &path) {

@@ -21,6 +21,22 @@ register nodes, send heartbeats and run dead-node checks concurrently.
 The test is compiled into `SimpliDFSTests` and runs with the rest of the
 unit tests via CTest.
 
+## Metaserver checkpoint failures
+
+Run `ctest --test-dir build -R 'MetadataCheckpointTest|SaveLoadMetadataWithModesAndSizes' --output-on-failure`
+on Linux. Short writes to either file and invalid destinations must leave the
+previous pair readable. A failed save throws, remains dirty for retry and
+causes exit 1 if the final shutdown save fails. A successful save clears only
+the dirty state it captured. Existing readers retain the prior inode.
+
+Use distinct regular files in stable private directories. Under the metadata
+lock the metaserver stages and syncs both owner-only files in the existing
+text formats. It replaces and directory-syncs the registry first, then the
+file metadata. Each replacement is atomic. A failure between renames can
+leave a newer registry with older file metadata. A directory sync failure
+leaves the replacement visible and its persistence unconfirmed. These saves
+do not coordinate replica snapshots or make client sync successful.
+
 ## Node checkpoint replacement
 
 Run `ctest --test-dir build -R 'NodeCheckpointTest|SaveLoadState' --output-on-failure`

@@ -9,12 +9,17 @@
 #include "gtest/gtest.h"
 #include <atomic>
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <sys/resource.h>
 #include <thread>
+#include <unistd.h>
 
 // Test Fixture for MetadataManager
 class MetadataManagerTest : public ::testing::Test {
@@ -280,6 +285,109 @@ TEST_F(MetadataManagerTest, SaveLoadMetadataWithModesAndSizes) {
 
     s1.stop(); s2.stop(); s3.stop();
 }
+
+namespace {
+class MetadataCheckpointTest : public ::testing::Test {
+protected:
+  MetadataManager manager;
+  std::filesystem::path directory;
+  std::string files;
+  std::string nodes;
+
+  void SetUp() override {
+    char name[] = "metadata-XXXXXX";
+    ASSERT_NE(::mkdtemp(name), nullptr);
+    directory = name;
+    files = (directory / "files").string();
+    nodes = (directory / "nodes").string();
+    ASSERT_TRUE(std::ofstream(files) << "example|cid|420|13|n1,n2\n");
+    ASSERT_TRUE(std::ofstream(nodes) << "n1|127.0.0.1:1001|10|11|1\n");
+    manager.loadMetadata(files, nodes);
+    // Model an older on-disk generation so premature publication is observable.
+    ASSERT_TRUE(std::ofstream(files) << "example|old|420|3|n1\n");
+    manager.registerNode("n2", "127.0.0.1", 1002);
+    manager.markDirty();
+  }
+
+  void TearDown() override {
+    if (!directory.empty())
+      std::filesystem::remove_all(directory);
+  }
+
+  void expectOriginalPair() const {
+    EXPECT_EQ(std::distance(std::filesystem::directory_iterator(directory),
+                            std::filesystem::directory_iterator{}),
+              2);
+    MetadataManager restored;
+    restored.loadMetadata(files, nodes);
+    EXPECT_EQ(restored.getFileHash("example"), "old");
+    EXPECT_TRUE(restored.isNodeRegistered("n1"));
+    EXPECT_FALSE(restored.isNodeRegistered("n2"));
+  }
+};
+
+TEST_F(MetadataCheckpointTest, ReplacementPreservesOpenReadersAndClearsDirty) {
+  std::ifstream previous(nodes);
+  ASSERT_TRUE(previous);
+  ASSERT_NO_THROW(manager.saveMetadata(files, nodes));
+  EXPECT_FALSE(manager.isDirty());
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(previous), {}),
+            "n1|127.0.0.1:1001|10|11|1\n");
+  MetadataManager restored;
+  restored.loadMetadata(files, nodes);
+  EXPECT_TRUE(restored.isNodeRegistered("n2"));
+  EXPECT_EQ(restored.getFileHash("example"), "cid");
+  EXPECT_EQ(restored.getFileNodes("example"),
+            (std::vector<std::string>{"n1", "n2"}));
+}
+
+TEST_F(MetadataCheckpointTest, FailedRegistryStagingPreservesBothAndRetries) {
+  const auto link = directory / "link";
+  std::filesystem::create_symlink("nodes", link);
+  ASSERT_THROW(manager.saveMetadata(files, link.string()), std::runtime_error);
+  EXPECT_TRUE(manager.isDirty());
+  EXPECT_TRUE(std::filesystem::is_symlink(link));
+  std::filesystem::remove(link);
+  expectOriginalPair();
+  ASSERT_NO_THROW(manager.saveMetadata(files, nodes));
+  EXPECT_FALSE(manager.isDirty());
+  MetadataManager restored;
+  restored.loadMetadata(files, nodes);
+  EXPECT_TRUE(restored.isNodeRegistered("n2"));
+}
+
+TEST_F(MetadataCheckpointTest, RejectsAliasedPathsAndMissingDirectory) {
+  EXPECT_THROW(
+      manager.saveMetadata(files, (directory / "." / "files").string()),
+      std::runtime_error);
+  EXPECT_THROW(manager.saveMetadata(files + "/missing", nodes),
+               std::runtime_error);
+  EXPECT_TRUE(manager.isDirty());
+  expectOriginalPair();
+}
+
+TEST_F(MetadataCheckpointTest, ShortWriteToEitherFileLeavesPairIntact) {
+  // Eight bytes interrupts metadata. Thirty-two fits metadata but interrupts
+  // the larger registry. Restrict only the child running each save.
+  for (rlim_t bytes : {8, 32}) {
+    EXPECT_EXIT(
+        {
+          const auto limit = (rlimit{bytes, bytes});
+          if (std::signal(SIGXFSZ, SIG_IGN) == SIG_ERR ||
+              ::setrlimit(RLIMIT_FSIZE, &limit) != 0)
+            ::_exit(2);
+          try {
+            manager.saveMetadata(files, nodes);
+          } catch (const std::runtime_error &) {
+            ::_exit(manager.isDirty() ? 0 : 3);
+          }
+          ::_exit(1);
+        },
+        ::testing::ExitedWithCode(0), "");
+    expectOriginalPair();
+  }
+}
+} // namespace
 
 TEST_F(MetadataManagerTest, PrimaryWriteFailurePreservesSizeAndHash) {
   const std::string filename = "primary-write.txt";
