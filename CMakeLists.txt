@@ -21,11 +21,7 @@ set(CMAKE_CXX_EXTENSIONS OFF) # Prefer not to use GNU extensions, stick to stand
 
 option(SIMPLIDFS_OBJECT_ONLY "Build only the local, immutable object store" OFF)
 if(SIMPLIDFS_OBJECT_ONLY)
-  find_path(SODIUM_INCLUDE_DIRS sodium.h)
-  find_library(SODIUM_LIBRARIES sodium)
-  if(NOT SODIUM_INCLUDE_DIRS OR NOT SODIUM_LIBRARIES)
-    message(FATAL_ERROR "The object store requires libsodium development files")
-  endif()
+  include(cmake/PinnedObjectSodium.cmake)
   include(CTest)
   include(cmake/ImmutableObject.cmake)
   return()

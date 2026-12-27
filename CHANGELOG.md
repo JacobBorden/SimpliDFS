@@ -3,6 +3,8 @@
 - Publish immutable SHA-256 objects to a local directory with file sync,
   atomic create, directory sync and verified reads through `ChunkStore` and
   the new `simplidfs-object` CLI. Existing in-memory CID behavior is unchanged.
+- Require a SHA-256-pinned local libsodium source archive for offline object-only
+  builds. Compile the matching headers and static library from that archive.
 
 ## [0.11.52] - 2025-07-05
 ### Fixed

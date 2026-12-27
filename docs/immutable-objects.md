@@ -18,15 +18,37 @@ Each object can contain at most 16 MiB (16,777,216 bytes).
 
 ## Build and exercise the CLI
 
-Install a C++17 compiler, CMake, libsodium development headers and Python 3
-for the tests. The object-only configuration uses system libsodium and
-performs no network downloads. A full SimpliDFS build includes the same
-library and executable.
+Use a C and C++17 toolchain, GNU Make, CMake and Python 3 for the tests.
+The object-only build consumes a local source archive. It never downloads a
+dependency or selects a system `sodium.h` or `-lsodium`. The full SimpliDFS
+build keeps its existing dependency configuration.
+
+Set `SODIUM_WORK` to a private absolute directory outside the repository.
+Prepare the archive once on a trusted build machine using a local
+[libsodium](https://github.com/jedisct1/libsodium/tree/26ea6b443361a9a95b0b3541114fb67902c2ce20) checkout at `SODIUM_REPO`.
+The object build pins the exact 1.0.19 source commit below and its archive
+SHA-256. Keep the upstream [ISC license](https://github.com/jedisct1/libsodium/blob/26ea6b443361a9a95b0b3541114fb67902c2ce20/LICENSE)
+and copyright notice with distributed copies. Do not substitute another
+archive with the same version label.
 
 ```sh
-cmake -S . -B build-objects -DSIMPLIDFS_OBJECT_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+archive="$SODIUM_WORK/libsodium-1.0.19.tar"
+git -C "$SODIUM_REPO" -c tar.umask=0002 -c core.autocrlf=false archive \
+  --format=tar --prefix=libsodium-1.0.19/ 26ea6b443361a9a95b0b3541114fb67902c2ce20 > "$archive"
+printf '%s  %s\n' 3f1b5f289699c414ca6c2765686d970f0fce6a9f3840f2d1a8beef9b2bfedf76 "$archive" | sha256sum --check -
+```
+
+Keep that tar outside the repository and pass its absolute path on the
+offline machine. Use a fresh, private build directory. Configure checks
+the digest before generating the project. CMake checks the local archive
+again immediately before extraction. Headers and the static library come
+from the same private build of those sources.
+
+```sh
+cmake -S . -B build-objects -DSIMPLIDFS_OBJECT_ONLY=ON \
+  -DSIMPLIDFS_SODIUM_ARCHIVE="$archive" -DCMAKE_BUILD_TYPE=Release
 cmake --build build-objects --parallel 2
-ctest --test-dir build-objects -R '^ImmutableObject$' --output-on-failure
+ctest --test-dir build-objects -R '^ImmutableObject' --output-on-failure
 root=$(mktemp -d)
 key=$(printf 'test' | sha256sum | cut -d' ' -f1)
 printf 'test' | build-objects/simplidfs-object put "$root" "$key"
@@ -80,3 +102,5 @@ empty payloads, boundary sizes and temporary directories. A second binary
 links test-only system-call wrappers to force short writes, I/O and sync
 errors, and process death on either side of publication. The production
 binary has no fault switch.
+
+The dependency test also supplies placeholder system headers and a library. Both a missing tar and a wrong SHA-256 must stop at configure time.

@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: MIT
 add_library(SimpliDFS_Immutable STATIC src/utilities/immutable_chunk.cpp)
+if(SIMPLIDFS_OBJECT_ONLY)
+  add_dependencies(SimpliDFS_Immutable simplidfs_object_sodium)
+endif()
 target_include_directories(SimpliDFS_Immutable PUBLIC include PRIVATE ${SODIUM_INCLUDE_DIRS})
 target_link_libraries(SimpliDFS_Immutable PUBLIC ${SODIUM_LIBRARIES})
 target_compile_features(SimpliDFS_Immutable PUBLIC cxx_std_17)
@@ -18,5 +21,8 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_test(NAME ImmutableObject
     COMMAND ${SIMPLIDFS_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/tests/objects/test_objects.py
             $<TARGET_FILE:simplidfs-object> $<TARGET_FILE:immutable-object-faults>)
-  set_tests_properties(ImmutableObject PROPERTIES TIMEOUT 120)
+  add_test(NAME ImmutableObjectDependency
+    COMMAND ${SIMPLIDFS_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/tests/objects/test_pinned_dependency.py
+            ${CMAKE_COMMAND})
+  set_tests_properties(ImmutableObject ImmutableObjectDependency PROPERTIES TIMEOUT 150)
 endif()
