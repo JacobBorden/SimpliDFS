@@ -1,4 +1,5 @@
 #include "utilities/blockio.hpp"
+#include "crypto/sha256.hpp"
 #include "utilities/cid_utils.hpp" // Added for digest_to_cid
 
 #include "blake3.h"
@@ -284,9 +285,7 @@ BlockIO::PipelineResult BlockIO::finalize_pipeline(
 
   if (hashing_enabled_) {
     if (hash_algo_ == HashAlgorithm::SHA256) {
-      crypto_hash_sha256(result.digest.data(),
-                         reinterpret_cast<const unsigned char *>(data.data()),
-                         data.size());
+      result.digest = sgns::utils::sha256(data);
     } else {
       blake3_hasher hasher;
       blake3_hasher_init(&hasher);

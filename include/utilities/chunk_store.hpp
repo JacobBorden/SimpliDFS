@@ -10,6 +10,27 @@
 
 class ChunkStore {
 public:
+    static constexpr std::size_t MaxObjectBytes = 16U * 1024U * 1024U;
+
+    /**
+     * @brief Atomically publish immutable bytes under a lowercase SHA-256.
+     * Thread-safe across cooperating processes on a private local filesystem.
+     * Does not modify the in-memory CID index. Throws on invalid input, an
+     * existing corrupt object, or any publication or sync failure. Retrying
+     * the identical input is safe even after an uncertain directory sync.
+     */
+    static void publishVerified(const std::string &root,
+                                const std::string &sha256,
+                                const std::vector<std::byte> &data);
+
+    /**
+     * @brief Read and verify one complete object before exposing its bytes.
+     * Thread-safe under the same conditions as publishVerified. Throws on
+     * absence or corruption. A valid empty object yields an empty vector.
+     */
+    static std::vector<std::byte> readVerified(const std::string &root,
+                                               const std::string &sha256);
+
     /**
      * @brief Add a chunk to the store.
      * @param data Raw bytes that make up the chunk.

@@ -162,6 +162,24 @@ TEST(BlockIOTest, FinalizeHashedSHA256) {
   EXPECT_EQ(result.digest, expected_digest);
 }
 
+TEST(BlockIOTest, SHA256PipelineMatchesStreamingDigestAndCID) {
+  for (const auto size : {0U, 3U, 65536U}) {
+    const auto data = create_byte_vector(size);
+    BlockIO streaming(1, BlockIO::CipherAlgorithm::XCHACHA20_POLY1305,
+                      BlockIO::HashAlgorithm::SHA256);
+    BlockIO pipeline(1, BlockIO::CipherAlgorithm::XCHACHA20_POLY1305,
+                     BlockIO::HashAlgorithm::SHA256);
+    pipeline.enable_hashing(true);
+    streaming.ingest(data.data(), data.size());
+    pipeline.ingest(data.data(), data.size());
+    const auto reference = streaming.finalize_hashed();
+    const auto result = pipeline.finalize_pipeline();
+    EXPECT_EQ(result.data, data);
+    EXPECT_EQ(result.digest, reference.digest);
+    EXPECT_EQ(result.cid, reference.cid);
+  }
+}
+
 TEST(BlockIOTest, FinalizeHashedMultipleChunks) {
   BlockIO bio;
   std::string str1 = "Chunk1";
