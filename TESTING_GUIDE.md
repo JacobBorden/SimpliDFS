@@ -53,6 +53,22 @@ over. Symlink targets are rejected. Failure after rename leaves the new
 version visible with persistence unconfirmed. Abrupt termination before
 rename can leave an unused temporary file.
 
+On startup only a missing checkpoint permits first boot. A failed restore
+exits with status 1 before starting the server, registering or saving. Keep
+the original file for diagnosis and retry with a known good checkpoint.
+The loader stages files and attributes together. It requires one YAML map
+with a `files` map and optional `xattrs` map, unique entries and the four
+read attributes for nonempty stored bytes. It rejects links and nonregular
+files. I/O and structural failures return false. Parser and Base64 errors
+can throw. Neither failure replaces the live files or attributes.
+
+The legacy writer produces zero bytes for an empty node, so complete
+truncation is indistinguishable from a valid empty checkpoint. A valid
+subset of files can also parse. This check does not verify file contents,
+the cluster key or checkpoint freshness. Reads still perform their usual
+integrity checks. Restore needs memory for the previous and staged states
+plus the encoded document.
+
 The node logs a failed periodic save to stderr and the node log and retries
 at the next 30-second interval. SIGTERM and SIGINT request one final save
 after any active save finishes. A failed final save reports an error and

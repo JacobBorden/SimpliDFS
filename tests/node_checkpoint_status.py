@@ -13,28 +13,27 @@ import time
 import unittest
 
 
-class CheckpointStatus(unittest.TestCase):
+class NodeProcess(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
         shutil.copy(Path(__file__).resolve().parents[1] / "rbac_policy.yaml", root)
         self.state = root / "probe_state.yaml"
-        self.state.write_text('files:\n  empty: ""\n')
+
         self.log = root / "logs/probe.log"
         self.console = root / "console"
         env = dict(PATH="/usr/bin:/bin", HOME=str(root),
                    SIMPLIDFS_VAR_DIR=str(root), SIMPLIDFS_CLUSTER_KEY=secrets.token_hex(32))
+        self.root = root
+        self.env = env
+
+    def start_node(self):
         with self.console.open("wb") as output:
             self.node = subprocess.Popen(
                 [NODE, "probe", "50101", "127.0.0.1", "50505"],
-                cwd=root, env=env, stdout=output, stderr=subprocess.STDOUT)
+                cwd=self.root, env=self.env, stdout=output, stderr=subprocess.STDOUT)
         self.addCleanup(self.stop_node)
-        self.wait_for(lambda: self.log.exists() and
-                      "registration attempt completed" in self.log.read_text(), 10)
-        # Block replacement only after startup, leaving the original intact.
-        self.original = self.state.rename(root / "original")
-        self.state.symlink_to(self.original)
 
     def stop_node(self):
         if self.node.poll() is None:
@@ -49,6 +48,51 @@ class CheckpointStatus(unittest.TestCase):
                 return
             time.sleep(0.05)
         self.fail("timed out waiting for checkpoint status")
+
+
+class CheckpointStartup(NodeProcess):
+    def expect_rejection(self):
+        self.start_node()
+        self.assertEqual(self.node.wait(timeout=5), 1)
+        self.assertIn("checkpoint restore failed", self.console.read_text())
+        self.assertNotIn("server started", self.log.read_text())
+
+    def test_incomplete_snapshot(self):
+        self.state.write_text("files: {data: AQ==}")
+        self.expect_rejection()
+        self.assertEqual(self.state.read_text(), "files: {data: AQ==}")
+
+    def test_dangling_link_is_not_first_boot(self):
+        self.state.symlink_to(self.root / "absent")
+        self.expect_rejection()
+        self.assertTrue(self.state.is_symlink())
+
+    def test_bad_encoding(self):
+        self.state.write_text("files: {data: '!!!'}")
+        self.expect_rejection()
+        self.assertEqual(self.state.read_text(), "files: {data: '!!!'}")
+
+    def test_first_boot_and_empty_restart(self):
+        for _ in range(2):
+            self.start_node()
+            self.wait_for(lambda: self.log.exists() and
+                          "registration attempt completed" in self.log.read_text(), 10)
+            self.node.send_signal(signal.SIGTERM)
+            self.assertEqual(self.node.wait(timeout=5), 0)
+            self.assertTrue(self.state.is_file())
+            self.log.unlink()
+
+
+class CheckpointStatus(NodeProcess):
+    def setUp(self):
+        super().setUp()
+        self.state.write_text('files:\n  empty: ""\n')
+        self.start_node()
+        self.wait_for(lambda: self.log.exists() and
+                      "registration attempt completed" in self.log.read_text(), 10)
+        # Block replacement only after startup, leaving the original intact.
+        self.original = self.state.rename(self.root / "original")
+        self.state.symlink_to(self.original)
 
     def check_failure(self, phase):
         message = f"{phase} checkpoint failed"

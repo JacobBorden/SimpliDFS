@@ -156,7 +156,23 @@ int main(int argc, char *argv[]) {
                                   "' created. Compression level " +
                                   std::to_string(opts.compressionLevel) +
                                   ", cipher " + opts.cipherAlgorithm);
-    node.loadState(statePath);
+    // Only an absent directory entry permits first boot. A dangling symlink
+    // or a failed restore must never start a writer with empty state.
+    bool restored = false;
+    try {
+      restored = std::filesystem::symlink_status(statePath).type() ==
+                     std::filesystem::file_type::not_found ||
+                 node.loadState(statePath);
+    } catch (...) {
+      // Parser diagnostics may contain checkpoint data.
+    }
+    if (!restored) {
+      const auto message =
+          "Node " + nodeName + " checkpoint restore failed at " + statePath;
+      std::cerr << message << std::endl;
+      Logger::getInstance().log(LogLevel::ERROR, message);
+      return 1;
+    }
 
     if (!certFile.empty() && !keyFile.empty()) {
       if (!node.enableServerTLS(certFile, keyFile)) {

@@ -173,6 +173,8 @@ public:
   /// True requires a synced file and parent directory. On failure after rename,
   /// the complete new checkpoint may already be visible.
   bool saveState(const std::string &path) const;
+  /// Thread-safe. False on I/O or invalid structure. YAML and Base64 decoding
+  /// errors can throw. Failed restores preserve the live files and attributes.
   bool loadState(const std::string &path);
 
 private:

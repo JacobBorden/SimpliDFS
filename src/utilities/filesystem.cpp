@@ -12,14 +12,18 @@
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm> // For std::copy, std::transform
+#include <cerrno>
 #include <cstddef> // For std::byte
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <fstream>  // For file output
 #include <iterator> // For std::back_inserter
 #include <map>
 #include <stdexcept> // For std::runtime_error
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -593,36 +597,110 @@ bool FileSystem::saveState(const std::string &path) const {
       .publish();
 }
 
+namespace {
+bool readCheckpoint(const std::string &path, std::string &bytes) {
+  if (path.find('\0') != std::string::npos)
+    return false;
+  simplidfs::detail::CheckpointFd fd(
+      ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+  struct stat info{};
+  if (fd.get() < 0 || ::fstat(fd.get(), &info) != 0 || !S_ISREG(info.st_mode))
+    return false;
+
+  // A short read must not turn a valid YAML prefix into the whole checkpoint.
+  bytes.resize(info.st_size);
+  size_t offset = 0;
+  while (offset < bytes.size()) {
+    const auto count =
+        ::read(fd.get(), bytes.data() + offset, bytes.size() - offset);
+    if (count < 0 && errno == EINTR)
+      continue;
+    if (count <= 0)
+      return false;
+    offset += static_cast<size_t>(count);
+  }
+  return true;
+}
+
+template <typename Map, typename Decode>
+bool decodeEntries(const YAML::Node &entries, Map &result, Decode decode) {
+  if (!entries.IsMap())
+    return false;
+  for (const auto &entry : entries) {
+    if (!entry.first.IsScalar() || !entry.second.IsScalar())
+      return false;
+    const auto &encoded = entry.second.Scalar();
+    if (encoded.find('\0') != std::string::npos)
+      return false;
+    auto bytes = cppcodec::base64_rfc4648::decode<std::string>(encoded);
+    if (!result.emplace(entry.first.Scalar(), decode(std::move(bytes))).second)
+      return false;
+  }
+  return true;
+}
+} // namespace
+
 bool FileSystem::loadState(const std::string &path) {
   std::lock_guard<std::mutex> lock(_Mutex);
-  std::ifstream in(path);
-  if (!in.is_open())
+  std::string bytes;
+  if (!readCheckpoint(path, bytes))
     return false;
-  YAML::Node root = YAML::Load(in);
-  _Files.clear();
-  _FileXattrs.clear();
-  if (root["files"]) {
-    for (auto it : root["files"]) {
-      std::string name = it.first.as<std::string>();
-      std::string enc = it.second.as<std::string>();
-      std::string bytes = cppcodec::base64_rfc4648::decode<std::string>(enc);
-      std::vector<std::byte> vec(bytes.size());
-      std::transform(bytes.begin(), bytes.end(), vec.begin(),
-                     [](char c) { return static_cast<std::byte>(c); });
-      _Files[name] = std::move(vec);
+
+  decltype(_Files) files;
+  decltype(_FileXattrs) attributes;
+  // The original writer emits zero bytes for a node with no files.
+  if (!bytes.empty()) {
+    const auto documents = YAML::LoadAll(bytes);
+    if (documents.size() != 1 || !documents.front().IsMap())
+      return false;
+    const auto &root = documents.front();
+    const auto data = root["files"];
+    const auto xattrs = root["xattrs"];
+    if (!data || root.size() != (xattrs ? 2U : 1U) ||
+        !decodeEntries(data, files, string_to_bytes))
+      return false;
+    if (xattrs) {
+      if (!xattrs.IsMap())
+        return false;
+      for (const auto &entry : xattrs) {
+        if (!entry.first.IsScalar())
+          return false;
+        const auto &name = entry.first.Scalar();
+        auto [attrs, inserted] = attributes.try_emplace(name);
+        if (!inserted || !files.count(name) ||
+            !decodeEntries(entry.second, attrs->second,
+                           [](std::string value) { return value; }))
+          return false;
+      }
     }
-  }
-  if (root["xattrs"]) {
-    for (auto it : root["xattrs"]) {
-      std::string name = it.first.as<std::string>();
-      for (auto xv : it.second) {
-        std::string enc = xv.second.as<std::string>();
-        std::string dec = cppcodec::base64_rfc4648::decode<std::string>(enc);
-        _FileXattrs[name][xv.first.as<std::string>()] = dec;
+    // A truncation between the files and xattrs sections can still parse.
+    for (const auto &[name, content] : files) {
+      const auto attrs = attributes.find(name);
+      if (content.empty()) {
+        if (attrs != attributes.end() && attrs->second.count("user.cid"))
+          return false;
+        continue;
+      }
+      if (attrs == attributes.end())
+        return false;
+      for (const auto *key : {"user.cid", "user.nonce", "user.original_size",
+                              "user.encrypted_size"}) {
+        const auto value = attrs->second.find(key);
+        if (value == attrs->second.end() || value->second.empty())
+          return false;
       }
     }
   }
-  updateStorageMetric();
+
+  _Files.swap(files);
+  _FileXattrs.swap(attributes);
+  try {
+    updateStorageMetric();
+  } catch (...) {
+    _Files.swap(files);
+    _FileXattrs.swap(attributes);
+    throw;
+  }
   return true;
 }
 

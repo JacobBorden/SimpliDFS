@@ -473,4 +473,73 @@ TEST_F(NodeCheckpointTest, RejectsInvalidTargetsWithoutFollowingLinks) {
   ASSERT_TRUE(restored.loadState(path));
   EXPECT_EQ(restored.readFile("data"), "seed");
 }
+
+TEST_F(NodeCheckpointTest, DecodeErrorsLeaveLiveFilesAndAttributesIntact) {
+  fs.setXattr("data", "user.test", "still here");
+  for (const auto *bad : {
+           "files: {first: '', second: '!!!'}",
+           "files: {first: ''}\nxattrs: {first: {x: YQ==, y: '!!!'}}",
+           "files: [",
+       }) {
+    ASSERT_TRUE(std::ofstream(path) << bad);
+    EXPECT_THROW(fs.loadState(path), std::exception);
+    EXPECT_EQ(fs.readFile("data"), "seed");
+    EXPECT_EQ(fs.getXattr("data", "user.test"), "still here");
+    EXPECT_FALSE(fs.fileExists("first"));
+  }
+}
+
+TEST_F(NodeCheckpointTest, RejectsIncompleteOrAmbiguousMappings) {
+  for (const auto *bad : {
+           "unknown: {}",
+           "files: []",
+           "files: {}\nxattrs: []",
+           "files: {first: AQ==}\nxattrs: {first: {user.cid: YQ==}}",
+           "files: {first: ''}\nxattrs: {first: {user.cid: YQ==}}",
+           "files: {first: ''}\nxattrs: {null: {}}",
+           "files: {first: \"\\0bad\"}",
+           "files: {first: null}",
+           "files: {first: AQ==}",
+           "files: {first: '', first: ''}",
+           "files: {}\nfiles: {}",
+           "files: {}\n---\nfiles: {}",
+           "files: {}\nxattrs: {missing: {}}",
+           "files: {first: ''}\nxattrs: {first: {x: '', x: ''}}",
+           "files: {first: ''}\nxattrs: {first: {}, first: {}}",
+           "files: {first: ''}\nxattrs: {first: []}",
+           "files: {first: ''}\nxattrs: {first: {x: null}}",
+       }) {
+    SCOPED_TRACE(bad);
+    ASSERT_TRUE(std::ofstream(path) << bad);
+    EXPECT_FALSE(fs.loadState(path));
+    EXPECT_EQ(fs.readFile("data"), "seed");
+    EXPECT_FALSE(fs.fileExists("first"));
+  }
+}
+
+TEST_F(NodeCheckpointTest, InvalidInputsPreserveLiveStateAndAllowRetry) {
+  ASSERT_TRUE(fs.writeFile("data", "live"));
+  const auto link = directory / "link";
+  std::filesystem::create_symlink("state.yaml", link);
+  EXPECT_FALSE(fs.loadState(link.string()));
+  EXPECT_FALSE(fs.loadState(directory.string()));
+  EXPECT_FALSE(fs.loadState(path + '\0' + "suffix"));
+  EXPECT_FALSE(fs.loadState(path + ".missing"));
+  EXPECT_EQ(fs.readFile("data"), "live");
+  ASSERT_TRUE(fs.loadState(path));
+  EXPECT_EQ(fs.readFile("data"), "seed");
+}
+
+TEST_F(NodeCheckpointTest, RestoresLegacyEmptyNodeAndEmptyFile) {
+  ASSERT_TRUE(std::ofstream(path, std::ios::trunc));
+  ASSERT_TRUE(fs.loadState(path));
+  EXPECT_TRUE(fs.listFiles().empty());
+  EXPECT_TRUE(fs.getXattr("data", "user.cid").empty());
+  ASSERT_TRUE(fs.createFile("empty"));
+  ASSERT_TRUE(fs.saveState(path));
+  FileSystem restored;
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_TRUE(restored.fileExists("empty"));
+  EXPECT_EQ(restored.readFileWithStatus("empty").error, 0);
+}
 } // namespace
