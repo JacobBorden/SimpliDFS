@@ -19,6 +19,18 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON) # Corrected True to ON
 set(CMAKE_CXX_EXTENSIONS OFF) # Prefer not to use GNU extensions, stick to standard C++
 
+option(SIMPLIDFS_OBJECT_ONLY "Build only the local, immutable object store" OFF)
+if(SIMPLIDFS_OBJECT_ONLY)
+  find_path(SODIUM_INCLUDE_DIRS sodium.h)
+  find_library(SODIUM_LIBRARIES sodium)
+  if(NOT SODIUM_INCLUDE_DIRS OR NOT SODIUM_LIBRARIES)
+    message(FATAL_ERROR "The object store requires libsodium development files")
+  endif()
+  include(CTest)
+  include(cmake/ImmutableObject.cmake)
+  return()
+endif()
+
 # Attempt to unify the C++ ABI for std::string
 add_compile_definitions(_GLIBCXX_USE_CXX11_ABI=1) 
 set_property(DIRECTORY PROPERTY COMPILE_DEFINITIONS _GLIBCXX_USE_CXX11_ABI=1)
@@ -312,10 +324,11 @@ target_link_libraries(rest_server PRIVATE SimpliDFS_Utils Boost::system Threads:
 
 
 # Utilities are now built as a library SimpliDFS_Utils via its own CMakeLists.txt
+enable_testing()
+include(cmake/ImmutableObject.cmake)
 add_subdirectory(src/utilities)
 
-# Add Google Test subdirectory and enable testing
-enable_testing()
+# Add Google Test subdirectory
 add_subdirectory(tests)
 
 # ⭐ NEW CODE

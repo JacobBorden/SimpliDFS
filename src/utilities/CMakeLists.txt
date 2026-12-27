@@ -51,6 +51,7 @@ endif()
 #Link dependencies to SimpliDFS_Utils
 target_link_libraries(SimpliDFS_Utils
     PUBLIC
+        SimpliDFS_Immutable
         cppcodec
         blake3
         ${SODIUM_LIBRARIES}

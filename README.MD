@@ -135,6 +135,14 @@ metaserver running on `127.0.0.1` port `50505` with TLS enabled:
 ./node NodeA 60010 127.0.0.1 50505 --cert certs/NodeA.crt --key certs/NodeA.key --ca certs/ca.crt
 ```
 
+### Local immutable objects
+
+Use [the immutable object helper](docs/immutable-objects.md) to pass bounded
+binary objects between processes on a trusted local filesystem. An object-only
+build requires a C++17 compiler and libsodium development files. Each write
+checks the supplied SHA-256, syncs the object and publishes its name atomically.
+The caller owns the commit manifest and retention policy.
+
 ### Snapshot CLI Example
 The `snapshot` command lets you capture the current state of the in-memory file
 system and restore it later.  Rolling back a corrupted file takes only a few
