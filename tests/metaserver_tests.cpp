@@ -326,6 +326,94 @@ protected:
   }
 };
 
+TEST_F(MetadataCheckpointTest, RejectsBadFileRowsWithoutPublishingPrefix) {
+  for (const auto *row :
+       {"bad|a|b|c|d|e\n", "bad|n1,\n", "bad\n", "|n1\n", "bad|0|1\n",
+        "bad|0|12x|n1\n", "bad|cid|4294967296|2|n1\n", "bad|cid|0|-1|n1\n",
+        "bad|cid|0|18446744073709551616|n1\n", "bad|cid|0|1|n1,,n2\n",
+        "good|n2\n", "bad|cid|0|1|n1"}) {
+    SCOPED_TRACE(row);
+    ASSERT_TRUE(std::ofstream(files) << "good|n1\n" << row);
+    EXPECT_THROW(manager.loadMetadata(files, nodes), std::runtime_error);
+    EXPECT_FALSE(manager.fileExists("good"));
+    EXPECT_EQ(manager.getFileHash("example"), "cid");
+    EXPECT_TRUE(manager.isNodeRegistered("n2"));
+    EXPECT_TRUE(manager.isDirty());
+  }
+}
+
+TEST_F(MetadataCheckpointTest, RegistryFailureRollsBackAllFileAttributes) {
+  for (const auto *row :
+       {"bad|addr|1|2\n", "bad|addr|1|2|3\n", "bad|addr|1|2|1",
+        "bad|addr|1x|2|1\n", "n3|addr|1|2|1\n"}) {
+    SCOPED_TRACE(row);
+    ASSERT_TRUE(std::ofstream(nodes) << "n3|addr|1|2|1\n" << row);
+    EXPECT_THROW(manager.loadMetadata(files, nodes), std::runtime_error);
+    EXPECT_FALSE(manager.isNodeRegistered("n3"));
+    EXPECT_TRUE(manager.isNodeRegistered("n2"));
+    EXPECT_EQ(manager.getFileHash("example"), "cid");
+    EXPECT_EQ(manager.getFileNodes("example"),
+              (std::vector<std::string>{"n1", "n2"}));
+    uint32_t mode, uid, gid;
+    uint64_t size;
+    ASSERT_EQ(manager.getFileAttributes("example", mode, uid, gid, size), 0);
+    EXPECT_EQ(mode, 420u);
+    EXPECT_EQ(size, 13u);
+    EXPECT_TRUE(manager.isDirty());
+  }
+}
+
+TEST_F(MetadataCheckpointTest, DistinguishesFirstBootFromMissingOrUnsafePeer) {
+  std::filesystem::remove(nodes);
+  EXPECT_THROW(manager.loadMetadata(files, nodes), std::runtime_error);
+  std::filesystem::create_directory(nodes);
+  EXPECT_THROW(manager.loadMetadata(files, nodes), std::runtime_error);
+  std::filesystem::remove(nodes);
+  std::filesystem::create_symlink("files", nodes);
+  EXPECT_THROW(manager.loadMetadata(files, nodes), std::runtime_error);
+  std::filesystem::remove(nodes);
+  std::filesystem::create_hard_link(files, nodes);
+  EXPECT_THROW(manager.loadMetadata(files, nodes), std::runtime_error);
+  std::filesystem::remove(files);
+  EXPECT_THROW(manager.loadMetadata(files, nodes), std::runtime_error);
+  std::filesystem::remove(nodes);
+  EXPECT_NO_THROW(manager.loadMetadata(files, nodes));
+  EXPECT_TRUE(manager.isNodeRegistered("n2"));
+  EXPECT_EQ(manager.getFileHash("example"), "cid");
+}
+
+TEST_F(MetadataCheckpointTest, RestoresLegacyAndEmptyPairsWithoutStaleHashes) {
+  ASSERT_TRUE(std::ofstream(files)
+              << "oldest|n1,n2\nlegacy|420|13|n1\n"
+              << "current||4294967295|18446744073709551615|\n");
+  ASSERT_NO_THROW(manager.loadMetadata(files, nodes));
+  EXPECT_FALSE(manager.fileExists("example"));
+  EXPECT_EQ(manager.getFileHash("example"), "");
+  EXPECT_FALSE(manager.isNodeRegistered("n2"));
+  EXPECT_EQ(manager.getFileNodes("oldest"),
+            (std::vector<std::string>{"n1", "n2"}));
+  uint32_t mode, uid, gid;
+  uint64_t size;
+  ASSERT_EQ(manager.getFileAttributes("legacy", mode, uid, gid, size), 0);
+  EXPECT_EQ(mode, 420u);
+  EXPECT_EQ(size, 13u);
+  ASSERT_EQ(manager.getFileAttributes("current", mode, uid, gid, size), 0);
+  EXPECT_EQ(mode, UINT32_MAX);
+  EXPECT_EQ(size, UINT64_MAX);
+  std::ofstream(files).close();
+  std::ofstream(nodes).close();
+  ASSERT_NO_THROW(manager.loadMetadata(files, nodes));
+  EXPECT_FALSE(manager.fileExists("legacy"));
+  EXPECT_FALSE(manager.isNodeRegistered("n1"));
+}
+
+TEST_F(MetadataCheckpointTest, CannotPublishUnrepresentableRegistry) {
+  manager.registerNode("bad|id", "127.0.0.1", 1111);
+  EXPECT_THROW(manager.saveMetadata(files, nodes), std::runtime_error);
+  EXPECT_TRUE(manager.isDirty());
+  expectOriginalPair();
+}
+
 TEST_F(MetadataCheckpointTest, ReplacementPreservesOpenReadersAndClearsDirty) {
   std::ifstream previous(nodes);
   ASSERT_TRUE(previous);

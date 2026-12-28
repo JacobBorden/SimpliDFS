@@ -7,20 +7,19 @@
 #include <cstdio>  // For std::tmpnam, remove
 #include "utilities/logger.h"
 
-// Helper function to write data to a temporary file and return its name
-std::string write_to_temp_file(const uint8_t* data, size_t size) {
-    // Using a fixed name for simplicity in a hermetic fuzzing environment.
-    // In a real scenario, ensure unique names if multiple fuzzers run concurrently.
-    std::string temp_filename = "fuzz_temp_metadata.dat";
-    std::ofstream ofs(temp_filename, std::ios::binary);
-    if (!ofs) {
-        // Cannot open file, return empty string to indicate failure.
-        // The fuzzer target should handle this gracefully.
-        return "";
-    }
-    ofs.write(reinterpret_cast<const char*>(data), size);
-    ofs.close();
-    return temp_filename;
+// Each fuzz process runs in its own disposable directory. Keep the two
+// inputs distinct so the second write cannot replace the first.
+static std::string write_to_temp_file(const std::string &temp_filename,
+                                      const uint8_t *data, size_t size) {
+  std::ofstream ofs(temp_filename, std::ios::binary);
+  if (!ofs) {
+    // Cannot open file, return empty string to indicate failure.
+    // The fuzzer target should handle this gracefully.
+    return "";
+  }
+  ofs.write(reinterpret_cast<const char *>(data), size);
+  ofs.close();
+  return temp_filename;
 }
 
 extern "C" int LLVMFuzzerInitialize(int *argc, char ***argv) {
@@ -41,21 +40,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size) {
     // This is a simple split. More sophisticated strategies could be used.
     size_t split_point = Size / 2;
 
-    std::string file_metadata_content_path;
-    std::string node_registry_content_path;
-
-    if (Size > 0) { // Ensure there's data to write
-       file_metadata_content_path = write_to_temp_file(Data, split_point);
-    } else {
-        // Create empty temp files if no data
-        file_metadata_content_path = write_to_temp_file(nullptr, 0);
-    }
-
-    if (Size > split_point) { // Ensure there's data for the second file
-        node_registry_content_path = write_to_temp_file(Data + split_point, Size - split_point);
-    } else {
-        node_registry_content_path = write_to_temp_file(nullptr, 0);
-    }
+    const auto file_metadata_content_path =
+        write_to_temp_file("fuzz_temp_metadata.dat", Data, split_point);
+    const auto node_registry_content_path = write_to_temp_file(
+        "fuzz_temp_registry.dat", Data + split_point, Size - split_point);
 
     // If file creation failed, exit early.
     if (file_metadata_content_path.empty() || node_registry_content_path.empty()) {

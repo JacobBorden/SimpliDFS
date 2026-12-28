@@ -182,13 +182,14 @@ int main(int argc, char *argv[]) {
   }
 
   Logger::getInstance().log(LogLevel::INFO, "Metaserver starting up...");
-  // Assuming loadMetadata is a public method of MetadataManager
-  // and metadataManager instance is accessible (declared extern above).
-  Logger::getInstance().log(
-      LogLevel::INFO,
-      "Loading metadata from file_metadata.dat and node_registry.dat");
-  metadataManager.loadMetadata(simplidfs::fileMetadataPath(),
-                               simplidfs::nodeRegistryPath());
+  try {
+    metadataManager.loadMetadata(simplidfs::fileMetadataPath(),
+                                 simplidfs::nodeRegistryPath());
+  } catch (const std::exception &e) {
+    std::cerr << "FATAL: Metaserver checkpoint restore failed: " << e.what()
+              << std::endl;
+    return 1;
+  }
 
   const char *id_env = std::getenv("RAFT_ID");
   const char *peers_env = std::getenv("RAFT_PEERS");

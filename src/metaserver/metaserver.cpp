@@ -20,6 +20,7 @@
 #include "utilities/server.h"
 #include <algorithm> // For std::min, std::remove
 #include <cerrno>    // For ENOENT, EACCES etc.
+#include <charconv>
 #include <chrono>
 #include <fcntl.h> // For open flags like O_RDONLY, O_WRONLY
 #include <filesystem>
@@ -1059,6 +1060,135 @@ bool MetadataManager::applySnapshotDelta(const std::string &nodeIdentifier,
   return changed;
 }
 
+namespace {
+// The text format has no quoting. Never replace a readable checkpoint with
+// records that the loader cannot distinguish from additional fields or rows.
+void checkField(const std::string &value, bool nodeId = false) {
+  if (value.empty() || value.find(METADATA_SEPARATOR) != std::string::npos ||
+      value.find_first_of("\r\n\0", 0, 3) != std::string::npos ||
+      (nodeId && value.find(NODE_LIST_SEPARATOR) != std::string::npos))
+    throw std::runtime_error("Invalid metaserver checkpoint field");
+}
+
+template <typename T> T parseDecimal(const std::string &field) {
+  T value{};
+  const auto *end = field.data() + field.size();
+  const auto result = std::from_chars(field.data(), end, value);
+  if (result.ec == std::errc::result_out_of_range)
+    throw std::out_of_range("Checkpoint number out of range");
+  if (result.ec != std::errc{} || result.ptr != end)
+    throw std::runtime_error("Invalid checkpoint number");
+  return value;
+}
+
+template <typename Consume>
+void readCheckpoint(const std::string &path, Consume consume) {
+  std::ifstream input(path);
+  if (!input)
+    throw std::runtime_error("Cannot open checkpoint " + path);
+  input.exceptions(std::ios::badbit);
+  std::string line;
+  while (std::getline(input, line)) {
+    // Every writer terminates every record, including the last one.
+    if (input.eof())
+      throw std::runtime_error("Unterminated checkpoint record in " + path);
+    if (!line.empty() && line.back() == '\r')
+      line.pop_back();
+    std::vector<std::string> fields;
+    size_t start = 0;
+    for (;;) {
+      const auto end = line.find(METADATA_SEPARATOR, start);
+      fields.push_back(line.substr(start, end - start));
+      if (end == std::string::npos)
+        break;
+      if (fields.size() == 5)
+        throw std::runtime_error("Extra checkpoint fields in " + path);
+      start = end + 1;
+    }
+    consume(fields);
+  }
+  if (!input.eof())
+    throw std::runtime_error("Cannot read checkpoint " + path);
+}
+} // namespace
+
+void MetadataManager::loadMetadata(const std::string &fileMetadataPath,
+                                   const std::string &nodeRegistryPath) {
+  std::lock_guard<std::mutex> lock(metadataMutex);
+  namespace fs = std::filesystem;
+  const auto files = fs::symlink_status(fileMetadataPath);
+  const auto nodes = fs::symlink_status(nodeRegistryPath);
+  if (!fs::exists(files) && !fs::exists(nodes))
+    return;
+  if (!fs::is_regular_file(files) || !fs::is_regular_file(nodes) ||
+      fs::equivalent(fileMetadataPath, nodeRegistryPath))
+    throw std::runtime_error("Checkpoint requires two distinct regular files");
+
+  decltype(fileMetadata) replicas;
+  decltype(fileModes) modes;
+  decltype(fileSizes) sizes;
+  decltype(fileHashes) hashes;
+  decltype(registeredNodes) registry;
+
+  readCheckpoint(fileMetadataPath, [&](const auto &row) {
+    if (row.size() != 2 && row.size() != 4 && row.size() != 5)
+      throw std::runtime_error("Invalid file metadata record");
+    const auto &name = row.front();
+    checkField(name);
+    auto [entry, inserted] = replicas.try_emplace(name);
+    if (!inserted)
+      throw std::runtime_error("Duplicate file metadata");
+    if (row.size() == 5 && !row[1].empty())
+      checkField(row[1]);
+    hashes.emplace(name, row.size() == 5 ? row[1] : "");
+    try {
+      const auto count = row.size();
+      modes.emplace(name,
+                    count == 2 ? 0U : parseDecimal<uint32_t>(row[count - 3]));
+      sizes.emplace(name,
+                    count == 2 ? 0U : parseDecimal<uint64_t>(row[count - 2]));
+    } catch (const std::out_of_range &) {
+      throw std::runtime_error("File mode or size out of range");
+    }
+    const auto &list = row.back();
+    if (!list.empty() && list.back() == NODE_LIST_SEPARATOR)
+      throw std::runtime_error("Incomplete replica list");
+    std::istringstream ids(list);
+    ids.exceptions(std::ios::badbit);
+    std::string id;
+    while (std::getline(ids, id, NODE_LIST_SEPARATOR)) {
+      checkField(id, true);
+      entry->second.push_back(id);
+    }
+  });
+
+  readCheckpoint(nodeRegistryPath, [&](const auto &row) {
+    if (row.size() != 5 || (row[4] != "0" && row[4] != "1"))
+      throw std::runtime_error("Invalid node registry record");
+    checkField(row[0], true);
+    checkField(row[1]);
+    NodeInfo info{};
+    info.nodeAddress = row[1];
+    info.isAlive = row[4] == "1";
+    try {
+      info.registrationTime = parseDecimal<time_t>(row[2]);
+      info.lastHeartbeat = parseDecimal<time_t>(row[3]);
+    } catch (const std::out_of_range &) {
+      // Legacy registry recovery skips nodes with unrepresentable times.
+      std::cerr << "Skipping out-of-range registry timestamp\n";
+      return;
+    }
+    if (!registry.emplace(row[0], std::move(info)).second)
+      throw std::runtime_error("Duplicate registry node");
+  });
+
+  fileMetadata.swap(replicas);
+  fileModes.swap(modes);
+  fileSizes.swap(sizes);
+  fileHashes.swap(hashes);
+  registeredNodes.swap(registry);
+}
+
 void MetadataManager::saveMetadata(const std::string &fileMetadataPath,
                                    const std::string &nodeRegistryPath) {
   std::lock_guard<std::mutex> lock(metadataMutex);
@@ -1072,6 +1202,7 @@ void MetadataManager::saveMetadata(const std::string &fileMetadataPath,
     std::ostringstream files;
     files.exceptions(std::ios::badbit | std::ios::failbit);
     for (const auto &[name, nodes] : fileMetadata) {
+      checkField(name);
       files << name << METADATA_SEPARATOR;
       if (const auto hash = fileHashes.find(name); hash != fileHashes.end())
         files << hash->second;
@@ -1083,6 +1214,7 @@ void MetadataManager::saveMetadata(const std::string &fileMetadataPath,
       for (size_t i = 0; i < nodes.size(); ++i) {
         if (i != 0)
           files << NODE_LIST_SEPARATOR;
+        checkField(nodes[i], true);
         files << nodes[i];
       }
       files << '\n';
@@ -1093,10 +1225,13 @@ void MetadataManager::saveMetadata(const std::string &fileMetadataPath,
 
     std::ostringstream nodes;
     nodes.exceptions(std::ios::badbit | std::ios::failbit);
-    for (const auto &[id, info] : registeredNodes)
+    for (const auto &[id, info] : registeredNodes) {
+      checkField(id, true);
+      checkField(info.nodeAddress);
       nodes << id << METADATA_SEPARATOR << info.nodeAddress
             << METADATA_SEPARATOR << info.registrationTime << METADATA_SEPARATOR
             << info.lastHeartbeat << METADATA_SEPARATOR << info.isAlive << '\n';
+    }
     simplidfs::detail::StagedCheckpoint registry(nodeRegistryPath, nodes.str());
     if (!registry.publish())
       throw std::runtime_error("Could not persist node registry");

@@ -37,6 +37,29 @@ leave a newer registry with older file metadata. A directory sync failure
 leaves the replacement visible and its persistence unconfirmed. These saves
 do not coordinate replica snapshots or make client sync successful.
 
+### Metaserver restore
+
+Run the checkpoint tests above and include
+`LoadNodeRegistrySkipsOutOfRangeTimestamps` in the CTest filter. At startup,
+two absent files permit first boot. A missing peer, nonregular file, alias,
+read error or malformed record stops the metaserver with exit 1 before it
+serves requests. Keep both originals for diagnosis and restore a known good
+pair together. Loading stages all five maps under the metadata lock, so allow
+memory for both old and incoming state. A failure preserves the live maps
+and pending save status.
+
+Records must end in LF or CRLF. Two-field and four-field file records still
+load without a hash. Mode and size are unsigned decimal values. Registry
+timestamps outside the platform time range still skip the affected node.
+The format cannot escape pipes, line breaks, NULs or commas in node IDs.
+An unrepresentable field prevents checkpoint publication. A successful
+client write does not guarantee that its name can be checkpointed.
+
+Empty files are valid. Truncation at a record boundary, loss of both files
+and mixed generations can remain undetectable. A successful load establishes
+neither freshness nor replica availability. Run the mounted recovery probe
+below to check actual bytes after periodic saves.
+
 ## Node checkpoint replacement
 
 Run `ctest --test-dir build -R 'NodeCheckpointTest|SaveLoadState' --output-on-failure`
