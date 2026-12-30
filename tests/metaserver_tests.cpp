@@ -289,6 +289,8 @@ TEST_F(MetadataManagerTest, SaveLoadMetadataWithModesAndSizes) {
 namespace {
 class MetadataCheckpointTest : public ::testing::Test {
 protected:
+  const std::vector<std::string> invalidNames{"", "a|b", "a\rb", "a\nb",
+                                              std::string("a\0b", 3)};
   MetadataManager manager;
   std::filesystem::path directory;
   std::string files;
@@ -405,6 +407,47 @@ TEST_F(MetadataCheckpointTest, RestoresLegacyAndEmptyPairsWithoutStaleHashes) {
   ASSERT_NO_THROW(manager.loadMetadata(files, nodes));
   EXPECT_FALSE(manager.fileExists("legacy"));
   EXPECT_FALSE(manager.isNodeRegistered("n1"));
+}
+
+TEST_F(MetadataCheckpointTest, RejectsUnsaveableCreateBeforeReplicaSelection) {
+  MetadataManager empty;
+  for (const auto &name : invalidNames) {
+    SCOPED_TRACE(name);
+    EXPECT_EQ(empty.addFile(name, {}, 0644), EINVAL);
+    EXPECT_FALSE(empty.fileExists(name));
+    EXPECT_FALSE(empty.isDirty());
+  }
+  EXPECT_EQ(empty.addFile("a,b%7C", {}, 0644), ERR_NO_REPLICA);
+}
+
+TEST_F(MetadataCheckpointTest, RejectedRenamePreservesCheckpoint) {
+  manager.clearDirty();
+  for (const auto &name : invalidNames) {
+    SCOPED_TRACE(name);
+    ASSERT_EQ(manager.renameFileEntry("example", name), EINVAL);
+    EXPECT_FALSE(manager.fileExists(name));
+    EXPECT_FALSE(manager.isDirty());
+  }
+  ASSERT_NO_THROW(manager.saveMetadata(files, nodes));
+  MetadataManager restored;
+  restored.loadMetadata(files, nodes);
+  EXPECT_EQ(restored.getFileNodes("example"),
+            (std::vector<std::string>{"n1", "n2"}));
+  EXPECT_EQ(restored.getFileHash("example"), "cid");
+  uint32_t mode, uid, gid;
+  uint64_t size;
+  ASSERT_EQ(restored.getFileAttributes("example", mode, uid, gid, size), 0);
+  EXPECT_EQ(mode, 420u);
+  EXPECT_EQ(size, 13u);
+}
+
+TEST_F(MetadataCheckpointTest, KeepsLiteralCommaAndPercentInFileName) {
+  ASSERT_EQ(manager.renameFileEntry("example", "a,b%7C"), 0);
+  manager.saveMetadata(files, nodes);
+  MetadataManager restored;
+  restored.loadMetadata(files, nodes);
+  EXPECT_FALSE(restored.fileExists("example"));
+  EXPECT_EQ(restored.getFileHash("a,b%7C"), "cid");
 }
 
 TEST_F(MetadataCheckpointTest, CannotPublishUnrepresentableRegistry) {

@@ -253,7 +253,8 @@ public:
     return "";
   }
 
-  // Modified addFile signature and functionality
+  // Returns EINVAL before replica selection if the checkpoint format cannot
+  // represent the name. Replica I/O runs outside the metadata lock.
   int addFile(const std::string &filename,
               const std::vector<std::string> &preferredNodes,
               unsigned int mode);
@@ -311,6 +312,8 @@ public:
   int truncateFile(const std::string &filename, uint64_t size);
   int truncateFile(const std::string &filename, uint64_t size, uint32_t uid);
 
+  // Rejects unrepresentable destinations with EINVAL before touching the
+  // source. Metadata changes are serialized under the metadata lock.
   int renameFileEntry(const std::string &old_filename,
                       const std::string &new_filename);
 

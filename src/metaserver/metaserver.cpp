@@ -83,10 +83,22 @@ bool MetadataManager::waitForFileMetadata(const std::string &filename,
   return false;
 }
 
-// Modified addFile to include mode and return an error code
+namespace {
+// Check the unquoted checkpoint format before creating replicas or moving
+// metadata. One invalid name would block every subsequent periodic save.
+bool fitsCheckpointField(std::string_view value) {
+  return !value.empty() &&
+         value.find(METADATA_SEPARATOR) == std::string_view::npos &&
+         value.find_first_of("\r\n\0", 0, 3) == std::string_view::npos;
+}
+} // namespace
+
 int MetadataManager::addFile(const std::string &filename,
                              const std::vector<std::string> &preferredNodes,
                              unsigned int mode) {
+  if (!fitsCheckpointField(filename))
+    return EINVAL;
+
   std::vector<std::string> targetNodes;
   std::vector<std::string> targetAddrs;
   std::unique_lock<std::mutex> lock(metadataMutex);
@@ -979,6 +991,8 @@ int MetadataManager::truncateFile(const std::string &filename, uint64_t size,
 
 int MetadataManager::renameFileEntry(const std::string &old_filename,
                                      const std::string &new_filename) {
+  if (!fitsCheckpointField(new_filename))
+    return EINVAL;
   if (!waitForFileMetadata(old_filename)) {
     return ENOENT;
   }
@@ -1064,8 +1078,7 @@ namespace {
 // The text format has no quoting. Never replace a readable checkpoint with
 // records that the loader cannot distinguish from additional fields or rows.
 void checkField(const std::string &value, bool nodeId = false) {
-  if (value.empty() || value.find(METADATA_SEPARATOR) != std::string::npos ||
-      value.find_first_of("\r\n\0", 0, 3) != std::string::npos ||
+  if (!fitsCheckpointField(value) ||
       (nodeId && value.find(NODE_LIST_SEPARATOR) != std::string::npos))
     throw std::runtime_error("Invalid metaserver checkpoint field");
 }

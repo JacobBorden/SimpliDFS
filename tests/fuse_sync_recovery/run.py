@@ -113,6 +113,25 @@ def expect_unavailable(path, flags):
         raise RuntimeError(f"unexpected open with flags={flags}")
 
 
+def check_rejected_names(path):
+    for name in ("a|b", "a\rb", "a\nb"):
+        target = path.with_name(name)
+        for operation in ("create", "rename"):
+            try:
+                if operation == "create":
+                    target.touch(exist_ok=False)
+                else:
+                    path.rename(target)
+            except OSError as exc:
+                if exc.errno != errno.EINVAL:
+                    raise
+            else:
+                raise RuntimeError(f"{operation} accepted unrepresentable name {name!r}")
+            if target.exists() or path.read_bytes() != SEED:
+                raise RuntimeError(f"rejected name {name!r} changed the namespace")
+    print("PASS create and rename returned EINVAL and preserved the seed")
+
+
 def expect_sync_unsupported(fd):
     # A missing callback can make the kernel silently accept later requests.
     for sync in (os.fsync, os.fdatasync, os.fsync, os.fdatasync):
@@ -132,6 +151,8 @@ def exercise(checkpoint, expect_unsupported):
         path = cluster.start()
         if path.write_bytes(SEED) != len(SEED) or path.read_bytes() != SEED:
             raise RuntimeError("seed readback failed")
+        if checkpoint:
+            check_rejected_names(path)
         order, cid, states = cluster.wait("seed checkpoints", snapshots, 45)
         primary = order[0]
         print(f"Seed persisted on {order}, primary={primary}")

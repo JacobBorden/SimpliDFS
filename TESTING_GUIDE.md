@@ -51,9 +51,17 @@ and pending save status.
 Records must end in LF or CRLF. Two-field and four-field file records still
 load without a hash. Mode and size are unsigned decimal values. Registry
 timestamps outside the platform time range still skip the affected node.
-The format cannot escape pipes, line breaks, NULs or commas in node IDs.
-An unrepresentable field prevents checkpoint publication. A successful
-client write does not guarantee that its name can be checkpointed.
+The metaserver returns `EINVAL` for create names and rename destinations that
+are empty or contain a pipe, CR, LF or NUL. It checks before contacting
+replicas or moving metadata. Commas and literal percent sequences in file
+names survive checkpoint restore. Node IDs also exclude commas. A registry
+field that cannot be represented still prevents checkpoint publication.
+
+The mounted `--checkpoint` probe below also tries create and rename with a pipe,
+CR and LF before the first overwrite. Each must return `EINVAL`, leave the
+destination absent and preserve the seed bytes. The direct manager tests
+cover empty names and embedded NULs, which cannot be passed as FUSE names.
+These checks leave the checkpoint format and write acknowledgement unchanged.
 
 Empty files are valid. Truncation at a record boundary, loss of both files
 and mixed generations can remain undetectable. A successful load establishes
