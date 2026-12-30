@@ -55,8 +55,12 @@ printf 'test' | build-objects/simplidfs-object put "$root" "$key"
 build-objects/simplidfs-object get "$root" "$key"
 ```
 
-The production CLI accepts `put ROOT SHA256` on raw stdin or
-`get ROOT SHA256` on raw stdout. Successful puts produce no output.
+The production CLI accepts `put ROOT SHA256` on raw stdin, `get ROOT SHA256`
+on raw stdout, `verify ROOT SHA256` (exits 0 when present and valid with no
+stdout, 1 when missing or corrupt), and `prune-pending ROOT MIN_AGE_SECONDS`
+(removes stale regular `.pending-*` staging files at least `MIN_AGE_SECONDS`
+old while ignoring committed digest entries and symlinks, printing the removed
+count to stdout). Successful puts produce no output.
 The CLI checks every byte before starting get output. Exit 0 means
 success, 1 means an operation failed and 2 signals incorrect usage.
 Discard output from unsuccessful processes, including failures in the

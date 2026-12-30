@@ -6,6 +6,7 @@
 #include <string>
 #include <mutex>
 #include <cstddef>
+#include <cstdint>
 #include <unordered_set>
 
 class ChunkStore {
@@ -30,6 +31,22 @@ public:
      */
     static std::vector<std::byte> readVerified(const std::string &root,
                                                const std::string &sha256);
+
+    /**
+     * @brief Verify one stored object in place without returning its payload.
+     * Throws on invalid digest, untrusted directory, absence, or corruption.
+     */
+    static void verifyStored(const std::string &root,
+                             const std::string &sha256);
+
+    /**
+     * @brief Remove stale ".pending-*" regular files at least minAgeSeconds old.
+     * Never removes committed digest files, symlinks, or subdirectories.
+     * Caller should run when writers are quiescent or use a sufficiently large age.
+     * Returns the number of removed temporary files.
+     */
+    static std::size_t prunePending(const std::string &root,
+                                    std::uint64_t minAgeSeconds);
 
     /**
      * @brief Add a chunk to the store.
