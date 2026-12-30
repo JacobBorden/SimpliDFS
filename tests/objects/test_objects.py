@@ -210,6 +210,61 @@ class ImmutableObject(unittest.TestCase):
         self.get(self.data)
         self.get(b"previous")
 
+    def test_verify_command(self):
+        for data in (b"", self.data, bytes(range(256)) * 64):
+            with self.subTest(size=len(data)):
+                key = digest(data)
+                self.rejected("verify", key)
+                self.put(data)
+                result = invoke(self.root, "verify", key)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, b"")
+        corrupt = self.root / digest(b"corrupt-me")
+        corrupt.write_bytes(b"wrong-bytes")
+        self.rejected("verify", corrupt.name)
+        link = self.root / digest(b"symlink-me")
+        link.symlink_to(self.root / self.key)
+        self.rejected("verify", link.name)
+
+    def test_prune_pending_removes_only_stale_regular_pending_files(self):
+        import time
+        self.put(self.data)
+        stale = self.root / ".pending-stale-1"
+        fresh = self.root / ".pending-fresh-2"
+        future = self.root / ".pending-future-3"
+        pending_link = self.root / ".pending-link-4"
+        pending_dir = self.root / ".pending-dir-5"
+        for path in (stale, fresh, future):
+            path.write_bytes(b"partial")
+        now = time.time()
+        os.utime(stale, (now - 120, now - 120))
+        os.utime(fresh, (now, now))
+        os.utime(future, (now + 600, now + 600))
+        pending_link.symlink_to(self.root / self.key)
+        pending_dir.mkdir()
+        # Reject invalid minAge values
+        for bad in ("", "-1", "+1", "01", "abc"):
+            res = invoke(self.root, "prune-pending", bad)
+            self.assertEqual(res.returncode, 2, bad)
+        res = invoke(self.root, "prune-pending", "60")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout, b"1\n")
+        self.assertFalse(stale.exists())
+        self.assertTrue(fresh.exists())
+        self.assertTrue(future.exists())
+        self.assertTrue(pending_link.is_symlink())
+        self.assertTrue(pending_dir.is_dir())
+        self.get(self.data)
+        # Age 0 cleans fresh but still preserves future, symlink, dir, and committed digest.
+        res2 = invoke(self.root, "prune-pending", "0")
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertEqual(res2.stdout, b"1\n")
+        self.assertFalse(fresh.exists())
+        self.assertTrue(future.exists())
+        self.assertTrue(pending_link.is_symlink())
+        self.assertTrue(pending_dir.is_dir())
+        self.get(self.data)
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]], verbosity=2)

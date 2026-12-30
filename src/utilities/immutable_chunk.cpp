@@ -6,6 +6,9 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <ctime>
+#include <dirent.h>
 #include <fcntl.h>
 #include <random>
 #include <stdexcept>
@@ -211,4 +214,72 @@ std::vector<std::byte> ChunkStore::readVerified(const std::string &root,
   checkName(sha256);
   const auto dir = directory(root);
   return readObject(dir.get(), sha256, sha256, false);
+}
+
+void ChunkStore::verifyStored(const std::string &root,
+                              const std::string &sha256) {
+  checkName(sha256);
+  const auto dir = directory(root);
+  (void)readObject(dir.get(), sha256, sha256, false);
+}
+
+std::size_t ChunkStore::prunePending(const std::string &root,
+                                     std::uint64_t minAgeSeconds) {
+  auto dir = directory(root);
+  const int dupFd = ::dup(dir.get());
+  if (dupFd < 0)
+    fail("dup");
+  DIR *dp = ::fdopendir(dupFd);
+  if (!dp) {
+    ::close(dupFd);
+    fail("fdopendir");
+  }
+  struct DirGuard {
+    DIR *ptr;
+    ~DirGuard() { ::closedir(ptr); }
+  } guard{dp};
+
+  const std::time_t now = ::time(nullptr);
+  if (now < 0)
+    fail("time");
+
+  constexpr const char *kPendingPrefix = ".pending-";
+  const std::size_t prefixLen = std::strlen(kPendingPrefix);
+  std::size_t removed = 0;
+
+  for (;;) {
+    errno = 0;
+    struct dirent *entry = ::readdir(dp);
+    if (!entry) {
+      if (errno != 0)
+        fail("readdir");
+      break;
+    }
+    if (std::strncmp(entry->d_name, kPendingPrefix, prefixLen) != 0)
+      continue;
+    struct stat info{};
+    if (::fstatat(dir.get(), entry->d_name, &info, AT_SYMLINK_NOFOLLOW) < 0) {
+      if (errno == ENOENT)
+        continue;
+      fail("fstatat");
+    }
+    if (!S_ISREG(info.st_mode))
+      continue;
+    if (info.st_mtime < 0 || info.st_mtime > now)
+      continue;
+    const std::uint64_t age = static_cast<std::uint64_t>(now - info.st_mtime);
+    if (age < minAgeSeconds)
+      continue;
+    if (::unlinkat(dir.get(), entry->d_name, 0) < 0) {
+      if (errno == ENOENT)
+        continue;
+      fail("unlinkat");
+    }
+    ++removed;
+  }
+
+  if (removed > 0)
+    dir.sync();
+  dir.closeChecked();
+  return removed;
 }
