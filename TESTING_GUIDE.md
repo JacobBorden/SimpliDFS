@@ -21,6 +21,26 @@ register nodes, send heartbeats and run dead-node checks concurrently.
 The test is compiled into `SimpliDFSTests` and runs with the rest of the
 unit tests via CTest.
 
+## Replica creation
+
+Run `ctest --test-dir build -R 'IntegrationTest|MetadataManagerTest.Create|RollbackOnPartial' --output-on-failure`.
+CMake stages the test RBAC policy in the test working directory. The loopback
+integration cases exercise three real node handlers with disposable data.
+
+A create publishes metadata only after three distinct registered addresses
+confirm a new file with the exact requested name. With no confirmations the
+manager returns `ERR_NO_REPLICA`. With partial confirmation or a changed
+registration it returns `ERR_INSUFFICIENT_REPLICA` and attempts deletion at
+only the original addresses that confirmed creation. An existing file is
+never a positive acknowledgement. The rollback test verifies that its binary
+contents survive while the two new replicas disappear.
+
+Rollback is best effort. A lost create reply may leave an unlisted file.
+A denied delete or an older node that disconnects without a delete reply
+leaves cleanup unconfirmed. Inspect the original nodes before retrying.
+The per-path lock coordinates operations in one metaserver. These replies
+establish neither cross-server ordering nor persistence across a crash.
+
 ## Metaserver checkpoint failures
 
 Run `ctest --test-dir build -R 'MetadataCheckpointTest|SaveLoadMetadataWithModesAndSizes' --output-on-failure`

@@ -80,9 +80,10 @@ struct Replica {
 
   // Run only the real request handler. Node::start would detach long-lived
   // workers that could access the fixture after teardown.
-  std::future<void> serveOne() {
-    return std::async(std::launch::async, [this] {
-      listener.serveOne([this](auto peer) { node.handleClient(peer); });
+  std::future<void> serve(unsigned requests = 1) {
+    return std::async(std::launch::async, [this, requests] {
+      for (unsigned i = 0; i < requests; ++i)
+        listener.serveOne([this](auto peer) { node.handleClient(peer); });
     });
   }
 };
@@ -122,7 +123,7 @@ TEST(IntegrationTest, EndToEndFileCreation) {
   create._Mode = S_IFREG | 0640;
   std::array<std::future<void>, 3> writes;
   for (size_t i = 0; i < replicas.size(); ++i)
-    writes[i] = replicas[i].serveOne();
+    writes[i] = replicas[i].serve();
   const auto created = exchange(create);
   ASSERT_EQ(created._Type, MessageType::CreateFileResponse);
   ASSERT_EQ(created._ErrorCode, 0);
@@ -145,11 +146,55 @@ TEST(IntegrationTest, EndToEndFileCreation) {
   for (auto &replica : replicas) {
     SCOPED_TRACE(replica.id);
     ASSERT_TRUE(replica.node.checkFileExistsOnNode(name));
-    auto read = replica.serveOne();
+    auto read = replica.serve();
     EXPECT_EQ(simplidfs::readReplica(Host, replica.listener.port(), name,
                                      simplidfs::ReadPolicy::RequireStatus),
               "");
     read.get();
   }
+}
+
+TEST(IntegrationTest, CreateRollbackPreservesExistingBytes) {
+  MetadataManager manager;
+  Replica first("first"), existing("existing"), last("last");
+  for (auto *replica : {&first, &existing, &last})
+    manager.registerNode(replica->id, Host, replica->listener.port());
+
+  const std::string name = "occupied";
+  const std::string bytes("old\0bytes", 9);
+  auto seed = existing.serve();
+  {
+    Networking::Client client(Host, existing.listener.port());
+    Message create{};
+    create._Type = MessageType::WriteFile;
+    create._Filename = name;
+    ASSERT_GT(client.Send(Message::Serialize(create).c_str()), 0);
+    ASSERT_EQ(simplidfs::receiveReadFrame(client),
+              "File occupied created successfully.");
+  }
+  seed.get();
+  ASSERT_TRUE(existing.node.writeFileAtOffset(name, bytes, 0));
+
+  auto a = first.serve(2);
+  auto b = existing.serve();
+  auto c = last.serve(2);
+  manager.clearDirty();
+  EXPECT_EQ(manager.addFile(name, {first.id, existing.id, last.id}, 0640),
+            ERR_INSUFFICIENT_REPLICA);
+  EXPECT_FALSE(manager.fileExists(name));
+  EXPECT_TRUE(manager.getFileHash(name).empty());
+  EXPECT_FALSE(manager.isDirty());
+  a.get();
+  b.get();
+  c.get();
+  EXPECT_FALSE(first.node.checkFileExistsOnNode(name));
+  EXPECT_FALSE(last.node.checkFileExistsOnNode(name));
+  EXPECT_EQ(manager.getNodeHealthState(first.id), NodeState::ALIVE);
+  EXPECT_EQ(manager.getNodeHealthState(last.id), NodeState::ALIVE);
+  auto read = existing.serve();
+  EXPECT_EQ(simplidfs::readReplica(Host, existing.listener.port(), name,
+                                   simplidfs::ReadPolicy::RequireStatus),
+            bytes);
+  read.get();
 }
 } // namespace

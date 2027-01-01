@@ -2004,9 +2004,15 @@ TEST_F(NetworkingTest, FuseGetattrSimulation) {
     Networking::Server ns0(1234); ns0.startListening();
     Networking::Server ns1(1235); ns1.startListening();
     Networking::Server ns2(1236); ns2.startListening();
-    std::thread t0([&](){auto c=ns0.Accept();ns0.Receive(c);ns0.Send("",c);ns0.DisconnectClient(c);});
-    std::thread t1([&](){auto c=ns1.Accept();ns1.Receive(c);ns1.Send("",c);ns1.DisconnectClient(c);});
-    std::thread t2([&](){auto c=ns2.Accept();ns2.Receive(c);ns2.Send("",c);ns2.DisconnectClient(c);});
+    const auto confirm = [&](Networking::Server &server) {
+      auto client = server.Accept();
+      server.Receive(client);
+      server.Send("File " + testFilePath + " created successfully.", client);
+      server.DisconnectClient(client);
+    };
+    std::thread t0(confirm, std::ref(ns0));
+    std::thread t1(confirm, std::ref(ns1));
+    std::thread t2(confirm, std::ref(ns2));
 
     // Now add the file.
     int addFileResult = metadataManager.addFile(testFilePath, {"testnode0", "testnode1", "testnode2"}, testFileMode);

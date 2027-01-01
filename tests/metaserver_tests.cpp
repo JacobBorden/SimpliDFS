@@ -7,6 +7,7 @@
 #include "utilities/networkexception.h"
 #include "utilities/server.h"
 #include "gtest/gtest.h"
+#include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
 #include <csignal>
@@ -16,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <limits>
 #include <sys/resource.h>
 #include <thread>
@@ -31,19 +33,24 @@ protected:
         std::thread th;
         std::vector<MessageType> received;
         std::atomic<bool> stopping{false};
-        DummyServer(int port, int expected,
-                    std::vector<std::string> writeReplies = {},
-                    std::string readReply = {},
-                    std::string incompleteReadFrame = {},
-                    std::string readStatus = "OK",
-                    std::string copyReply = "Receive command processed.",
-                    std::string truncateReply = "Truncated.",
-                    bool allowCreate = false,
-                    std::function<void()> beforeRead = {})
+        using Responder =
+            std::function<void(Networking::Server &,
+                               Networking::ClientConnection, const Message &)>;
+        DummyServer(int port, int expected, Responder respond)
+            : DummyServer(port, expected, {}, {}, {}, "OK", {}, {}, false, {},
+                          std::move(respond)) {}
+        DummyServer(
+            int port, int expected, std::vector<std::string> writeReplies = {},
+            std::string readReply = {}, std::string incompleteReadFrame = {},
+            std::string readStatus = "OK",
+            std::string copyReply = "Receive command processed.",
+            std::string truncateReply = "Truncated.", bool allowCreate = false,
+            std::function<void()> beforeRead = {}, Responder respond = {})
             : server(port) {
           server.startListening();
           th = std::thread([this, expected, allowCreate,
                             beforeRead = std::move(beforeRead),
+                            respond = std::move(respond),
                             replies = std::move(writeReplies),
                             readReply = std::move(readReply),
                             readStatus = std::move(readStatus),
@@ -67,6 +74,11 @@ protected:
                 Message msg =
                     Message::Deserialize(std::string(raw.begin(), raw.end()));
                 received.push_back(msg._Type);
+                if (respond) {
+                  respond(server, conn, msg);
+                  server.DisconnectClient(conn);
+                  continue;
+                }
                 if (msg._Type == MessageType::ReadReplica) {
                   if (beforeRead)
                     beforeRead();
@@ -85,9 +97,12 @@ protected:
                     continue;
                   }
                   reply = readReply;
-                } else if (allowCreate && msg._Type == MessageType::WriteFile &&
-                           msg._Content.empty() && readStatus == "ENOENT") {
-                  readStatus = "OK";
+                } else if (msg._Type == MessageType::DeleteFile) {
+                  reply = "File " + msg._Filename + " deleted.";
+                } else if (msg._Type == MessageType::WriteFile &&
+                           msg._Content.empty()) {
+                  if (allowCreate && readStatus == "ENOENT")
+                    readStatus = "OK";
                   reply = "File " + msg._Filename + " created successfully.";
                 } else if (msg._Type == MessageType::TruncateFile) {
                   EXPECT_EQ(msg._Size, msg._Content.size());
@@ -992,6 +1007,99 @@ TEST_F(MetadataManagerTest, ZeroReplicaFails) {
     int res = metadataManager.addFile("zero.txt", nodes, 0644);
     EXPECT_EQ(res, ERR_NO_REPLICA);
     EXPECT_FALSE(metadataManager.fileExists("zero.txt"));
+}
+
+TEST_F(MetadataManagerTest, CreateRequiresCompleteMatchingReplies) {
+  for (const std::string reply :
+       {"Access denied", "", "File other created successfully.",
+        "File denied (already exists) processed successfully.", "partial"}) {
+    SCOPED_TRACE(reply);
+    MetadataManager manager;
+    const auto respond = [&](auto &server, auto conn, const Message &) {
+      if (reply != "partial") {
+        server.Send(reply, conn);
+        return;
+      }
+      // Advertise one more byte than the entire success string, then close.
+      const std::string payload = "File denied created successfully.";
+      const auto size = htonl(payload.size() + 1);
+      const std::string frame =
+          std::string(reinterpret_cast<const char *>(&size), sizeof(size)) +
+          payload;
+      EXPECT_EQ(::send(conn.clientSocket, frame.data(), frame.size(), 0),
+                static_cast<ssize_t>(frame.size()));
+    };
+    DummyServer peer(14004, 2, respond);
+    manager.registerNode("A", "127.0.0.1", 14004);
+    manager.clearDirty();
+    EXPECT_EQ(manager.addFile("denied", {"A"}, 0644), ERR_NO_REPLICA);
+    peer.cancel();
+    EXPECT_EQ(peer.received,
+              (std::vector<MessageType>{MessageType::WriteFile}));
+    EXPECT_EQ(manager.getNodeHealthState("A"), NodeState::SUSPECT);
+    EXPECT_FALSE(manager.fileExists("denied"));
+    EXPECT_FALSE(manager.isDirty());
+  }
+}
+
+TEST_F(MetadataManagerTest, CreateRechecksRegistrationAndRollbackReply) {
+  metadataManager.registerNode("A", "127.0.0.1", 14005);
+  metadataManager.registerNode("B", "127.0.0.1", 14006);
+  metadataManager.registerNode("C", "127.0.0.1", 14007);
+  const auto respond = [&](auto &server, auto conn, const Message &msg) {
+    if (msg._Type == MessageType::WriteFile) {
+      metadataManager.registerNode("A", "127.0.0.1", 14008);
+      server.Send("File moved created successfully.", conn);
+    } else {
+      server.Send("Access denied", conn);
+    }
+  };
+  DummyServer a(14005, 3), b(14006, 3);
+  DummyServer c(14007, 3, respond);
+  EXPECT_EQ(metadataManager.addFile("moved", {"A", "B", "C"}, 0644),
+            ERR_INSUFFICIENT_REPLICA);
+  a.cancel();
+  b.cancel();
+  c.cancel();
+  EXPECT_FALSE(metadataManager.fileExists("moved"));
+  for (auto *peer : {&a, &b, &c})
+    EXPECT_EQ(peer->received,
+              (std::vector<MessageType>{MessageType::WriteFile,
+                                        MessageType::DeleteFile}));
+  EXPECT_EQ(metadataManager.getNodeHealthState("C"), NodeState::SUSPECT);
+}
+
+TEST_F(MetadataManagerTest, CreateCountsDistinctEndpointsOnce) {
+  metadataManager.registerNode("A", "127.0.0.1", 14009);
+  metadataManager.registerNode("alias", "127.0.0.1", 14009);
+  metadataManager.registerNode("B", "127.0.0.1", 14010);
+  metadataManager.registerNode("C", "127.0.0.1", 14011);
+  DummyServer a(14009, 5), b(14010, 5), c(14011, 5);
+  metadataManager.clearDirty();
+  const auto create = [&] {
+    return metadataManager.addFile("race", {"A", "alias", "B", "C"}, 0644);
+  };
+  auto other = std::async(std::launch::async, create);
+  const auto first = create();
+  const auto second = other.get();
+  a.cancel();
+  b.cancel();
+  c.cancel();
+  EXPECT_TRUE((first == 0 && second == EEXIST) ||
+              (second == 0 && first == EEXIST));
+  EXPECT_TRUE(metadataManager.isDirty());
+  EXPECT_EQ(metadataManager.getFileNodes("race"),
+            (std::vector<std::string>{"A", "B", "C"}));
+  for (auto *peer : {&a, &b, &c})
+    EXPECT_EQ(peer->received,
+              (std::vector<MessageType>{MessageType::WriteFile}));
+}
+
+TEST_F(MetadataManagerTest, CreateRejectsMalformedEndpoint) {
+  metadataManager.registerNode("bad", "127.0.0.1:invalid", 14012);
+  EXPECT_EQ(metadataManager.addFile("bad", {"bad"}, 0644), ERR_NO_REPLICA);
+  EXPECT_FALSE(metadataManager.fileExists("bad"));
+  EXPECT_EQ(metadataManager.getNodeHealthState("bad"), NodeState::SUSPECT);
 }
 
 TEST_F(MetadataManagerTest, RollbackOnPartial) {

@@ -99,116 +99,97 @@ int MetadataManager::addFile(const std::string &filename,
   if (!fitsCheckpointField(filename))
     return EINVAL;
 
-  std::vector<std::string> targetNodes;
-  std::vector<std::string> targetAddrs;
+  // Keep another create or unlink from racing this attempt's rollback.
+  const auto fileLock = getFileWriteLock(filename);
+  std::lock_guard<std::mutex> fileGuard(*fileLock);
   std::unique_lock<std::mutex> lock(metadataMutex);
-  if (fileMetadata.count(filename)) {
-    Logger::getInstance().log(
-        LogLevel::WARN,
-        "[MetadataManager] addFile: File already exists: " + filename);
+  if (fileMetadata.count(filename))
     return EEXIST;
-  }
 
-  for (const auto &nodeID : preferredNodes) {
-    if (targetNodes.size() >= DEFAULT_REPLICATION_FACTOR)
+  struct Target {
+    std::string id;
+    std::string address;
+    bool created = false;
+  };
+  std::vector<Target> targets;
+  const auto select = [&](const std::string &id, const NodeInfo &node) {
+    if (node.isAlive && !healthTracker_.isNodeDead(id) &&
+        healthCache_.state(id) == NodeState::ALIVE &&
+        std::none_of(targets.begin(), targets.end(), [&](const Target &t) {
+          return t.address == node.nodeAddress;
+        }))
+      targets.push_back({id, node.nodeAddress});
+  };
+  for (const auto &id : preferredNodes) {
+    if (targets.size() == DEFAULT_REPLICATION_FACTOR)
       break;
-    auto it = registeredNodes.find(nodeID);
-    if (it != registeredNodes.end() && it->second.isAlive &&
-        !healthTracker_.isNodeDead(nodeID) &&
-        healthCache_.state(nodeID) == NodeState::ALIVE) {
-      if (std::find(targetNodes.begin(), targetNodes.end(), nodeID) ==
-          targetNodes.end()) {
-        targetNodes.push_back(nodeID);
-        targetAddrs.push_back(it->second.nodeAddress);
-      }
-    }
+    const auto it = registeredNodes.find(id);
+    if (it != registeredNodes.end())
+      select(id, it->second);
   }
-
-  if (targetNodes.size() < DEFAULT_REPLICATION_FACTOR) {
-    for (const auto &entry : registeredNodes) {
-      if (targetNodes.size() >= DEFAULT_REPLICATION_FACTOR)
-        break;
-      const std::string &nodeID = entry.first;
-      if (entry.second.isAlive && !healthTracker_.isNodeDead(nodeID) &&
-          healthCache_.state(nodeID) == NodeState::ALIVE) {
-        if (std::find(targetNodes.begin(), targetNodes.end(), nodeID) ==
-            targetNodes.end()) {
-          targetNodes.push_back(nodeID);
-          targetAddrs.push_back(entry.second.nodeAddress);
-        }
-      }
-    }
+  for (const auto &[id, node] : registeredNodes) {
+    if (targets.size() == DEFAULT_REPLICATION_FACTOR)
+      break;
+    select(id, node);
   }
-
   lock.unlock();
 
-  std::vector<std::string> successes;
-  std::vector<std::string> successAddrs;
-  for (size_t i = 0; i < targetNodes.size(); ++i) {
-    const std::string &nodeID = targetNodes[i];
-    const std::string &addr = targetAddrs[i];
-    std::string ip = addr.substr(0, addr.find(':'));
-    int port = std::stoi(addr.substr(addr.find(':') + 1));
-
-    Message createMsg;
-    createMsg._Type = MessageType::WriteFile;
-    createMsg._Filename = filename;
-    createMsg._Content = "";
-
+  const auto confirmed = [&](const Target &target, MessageType type,
+                             const std::string &expected) {
     try {
-      Networking::Client client(ip.c_str(), port);
-      client.Send(Message::Serialize(createMsg).c_str());
-      (void)client.Receive();
-      client.Disconnect();
-      healthTracker_.recordSuccess(nodeID);
-      healthCache_.recordSuccess(nodeID);
-      successes.push_back(nodeID);
-      successAddrs.push_back(addr);
+      const auto endpoint = simplidfs::parseReplicaEndpoint(target.address);
+      if (!endpoint)
+        throw std::invalid_argument("invalid replica endpoint");
+      Message message{};
+      message._Type = type;
+      message._Filename = filename;
+      Networking::Client client(endpoint->first.c_str(), endpoint->second);
+      if (client.Send(Message::Serialize(message).c_str()) <= 0 ||
+          simplidfs::receiveReadFrame(client) != expected)
+        throw std::runtime_error("missing or invalid acknowledgement");
+      healthTracker_.recordSuccess(target.id);
+      healthCache_.recordSuccess(target.id);
+      return true;
     } catch (const std::exception &e) {
+      healthCache_.recordFailure(target.id);
+      const std::string operation =
+          type == MessageType::WriteFile ? "create" : "rollback delete";
       Logger::getInstance().log(
-          LogLevel::ERROR,
-          "[MetadataManager] Failed to send create command to node " + nodeID +
-              ": " + e.what());
-      healthCache_.recordFailure(nodeID);
+          LogLevel::ERROR, "Unconfirmed " + operation + " on " + target.id +
+                               " for " + filename + ": " + e.what());
+      return false;
     }
-  }
+  };
 
-  if (successes.empty()) {
-    Logger::getInstance().log(LogLevel::ERROR,
-                              "addFile failed: zero replicas created");
+  std::vector<std::string> successes;
+  const auto created = "File " + filename + " created successfully.";
+  for (auto &target : targets) {
+    target.created = confirmed(target, MessageType::WriteFile, created);
+    if (target.created)
+      successes.push_back(target.id);
+  }
+  if (successes.empty())
     return ERR_NO_REPLICA;
-  }
 
-  if (successes.size() < DEFAULT_REPLICATION_FACTOR) {
-    Logger::getInstance().log(LogLevel::WARN,
-                              "addFile partial success for " + filename);
-    Message delMsg;
-    delMsg._Type = MessageType::DeleteFile;
-    delMsg._Filename = filename;
-    for (size_t i = 0; i < successes.size(); ++i) {
-      const std::string &nodeID = successes[i];
-      const std::string &addr = successAddrs[i];
-      std::string ip = addr.substr(0, addr.find(':'));
-      int port = std::stoi(addr.substr(addr.find(':') + 1));
-      try {
-        Networking::Client client(ip.c_str(), port);
-        client.Send(Message::Serialize(delMsg).c_str());
-        (void)client.Receive();
-        client.Disconnect();
-        healthTracker_.recordSuccess(nodeID);
-        healthCache_.recordSuccess(nodeID);
-      } catch (const std::exception &e) {
-        Logger::getInstance().log(
-            LogLevel::ERROR,
-            "[MetadataManager] Failed rollback delete to node " + nodeID +
-                ": " + e.what());
-        healthCache_.recordFailure(nodeID);
-      }
+  lock.lock();
+  const auto stillRegistered = [&](const Target &target) {
+    const auto it = registeredNodes.find(target.id);
+    return it != registeredNodes.end() && it->second.isAlive &&
+           it->second.nodeAddress == target.address;
+  };
+  if (successes.size() != DEFAULT_REPLICATION_FACTOR ||
+      !std::all_of(targets.begin(), targets.end(), stillRegistered)) {
+    lock.unlock();
+    // A lost reply can leave an orphan. Never delete a pre-existing or
+    // ambiguous replica, or redirect cleanup to a newly registered address.
+    const auto deleted = "File " + filename + " deleted.";
+    for (const auto &target : targets) {
+      if (target.created)
+        confirmed(target, MessageType::DeleteFile, deleted);
     }
     return ERR_INSUFFICIENT_REPLICA;
   }
 
-  lock.lock();
   fileMetadata[filename] = successes;
   fileModes[filename] = mode;
   fileSizes[filename] = 0;
@@ -217,6 +198,7 @@ int MetadataManager::addFile(const std::string &filename,
     DigestResult dr = bio.finalize_hashed();
     fileHashes[filename] = dr.cid;
   }
+  markDirty();
   lock.unlock();
 
   std::ostringstream oss_add;
@@ -239,6 +221,8 @@ int MetadataManager::addFile(const std::string &filename,
 
 // Modified removeFile to update new maps and return bool
 bool MetadataManager::removeFile(const std::string &filename) {
+  const auto fileLock = getFileWriteLock(filename);
+  std::lock_guard<std::mutex> fileGuard(*fileLock);
   std::vector<std::string> nodesToNotify;
   std::vector<std::string> nodeAddrs;
   std::unique_lock<std::mutex> lock(metadataMutex);
@@ -996,6 +980,8 @@ int MetadataManager::renameFileEntry(const std::string &old_filename,
   if (!waitForFileMetadata(old_filename)) {
     return ENOENT;
   }
+  const auto destination = getFileWriteLock(new_filename);
+  std::lock_guard<std::mutex> destinationGuard(*destination);
   std::lock_guard<std::mutex> lock(metadataMutex);
   if (fileMetadata.count(new_filename)) {
     return EEXIST;

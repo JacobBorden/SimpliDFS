@@ -504,27 +504,11 @@ public:
       case MessageType::DeleteFile: {
         if (!allowed("delete"))
           break;
-        std::cout << "[NODE " << nodeName << "] Received DeleteFile for "
-                  << message._Filename << std::endl;
-        bool success = fileSystem.deleteFile(message._Filename);
-        if (success) {
-          std::cout << "[NODE " << nodeName << "] File " << message._Filename
-                    << " deleted successfully." << std::endl;
-          // STUB: server.Send(("File " + message._Filename + "
-          // deleted.").c_str(), client);
-          std::cout << "[NODE " << nodeName
-                    << "_STUB] Sent delete confirmation to metaserver/client."
-                    << std::endl;
+        if (fileSystem.deleteFile(message._Filename)) {
           recordSnapshotDelta();
+          server.Send("File " + message._Filename + " deleted.", client);
         } else {
-          std::cout << "[NODE " << nodeName << "] Error: Unable to delete file "
-                    << message._Filename << " (not found or other error)."
-                    << std::endl;
-          // STUB: server.Send(("Error deleting " + message._Filename).c_str(),
-          // client);
-          std::cout << "[NODE " << nodeName
-                    << "_STUB] Sent delete error to metaserver/client."
-                    << std::endl;
+          server.Send("Error deleting " + message._Filename, client);
         }
         break;
       }

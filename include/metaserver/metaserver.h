@@ -254,7 +254,10 @@ public:
   }
 
   // Returns EINVAL before replica selection if the checkpoint format cannot
-  // represent the name. Replica I/O runs outside the metadata lock.
+  // represent the name. Serialize by path, releasing metadataMutex for I/O.
+  // Publish only after three distinct endpoints confirm new files. Return
+  // ERR_NO_REPLICA for no confirmations or ERR_INSUFFICIENT_REPLICA after
+  // best-effort rollback. These acknowledgements do not guarantee persistence.
   int addFile(const std::string &filename,
               const std::vector<std::string> &preferredNodes,
               unsigned int mode);
