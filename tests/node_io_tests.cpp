@@ -192,6 +192,81 @@ protected:
   }
 };
 
+TEST_F(ReplicaCopyTest, CheckpointRequiresConfiguredDestination) {
+  BlockIO hash;
+  const std::string data = "original bytes";
+  hash.ingest(reinterpret_cast<const std::byte *>(data.data()), data.size());
+  EXPECT_EQ(request(MessageType::CheckpointReplica, hash.finalize_hashed().cid,
+                    1000, "copy", {}, data.size()),
+            "EIO");
+}
+
+class ReplicaCheckpointTest : public ReplicaCopyTest {
+protected:
+  std::filesystem::path directory;
+  std::string path;
+
+  void SetUp() override {
+    char name[] = "replica-checkpoint-XXXXXX";
+    ASSERT_NE(::mkdtemp(name), nullptr);
+    directory = name;
+    path = (directory / "state.yaml").string();
+    prepare_rbac_policy();
+    target = std::make_unique<Node>(
+        "destination", 12451, 1, BlockIO::CipherAlgorithm::XCHACHA20_POLY1305,
+        path);
+    ASSERT_TRUE(listener.startListening());
+    ASSERT_EQ(request(MessageType::WriteFile),
+              "File copy created successfully.");
+  }
+
+  void TearDown() override {
+    ReplicaCopyTest::TearDown();
+    if (!directory.empty())
+      std::filesystem::remove_all(directory);
+  }
+
+  std::string checkpoint(const std::string &expected, uint32_t uid = 1000) {
+    BlockIO hash;
+    if (!expected.empty())
+      hash.ingest(reinterpret_cast<const std::byte *>(expected.data()),
+                  expected.size());
+    return request(MessageType::CheckpointReplica, hash.finalize_hashed().cid,
+                   uid, "copy", {}, expected.size());
+  }
+};
+
+TEST_F(ReplicaCheckpointTest, ConfirmsEmptyAndBinaryBytesOnlyAfterSave) {
+  EXPECT_EQ(checkpoint("", 1001), "Access denied");
+  EXPECT_FALSE(std::filesystem::exists(path));
+  ASSERT_EQ(checkpoint(""), "Checkpointed.");
+  FileSystem restored;
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_TRUE(restored.fileExists("copy"));
+  EXPECT_EQ(restored.readFileWithStatus("copy").error, 0);
+
+  const std::string bytes("a\0|b\xff", 5);
+  ASSERT_EQ(request(MessageType::WriteFile, bytes),
+            "File copy written successfully.");
+  EXPECT_EQ(checkpoint("other"), "EIO");
+  EXPECT_EQ(checkpoint(bytes, 1001), "Access denied");
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_EQ(restored.readFile("copy"), "");
+
+  ASSERT_EQ(checkpoint(bytes), "Checkpointed.");
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_EQ(restored.readFile("copy"), bytes);
+  EXPECT_EQ(request(MessageType::ReadReplica), bytes);
+}
+
+TEST_F(ReplicaCheckpointTest, FailedPublicationCanRetry) {
+  ASSERT_TRUE(std::filesystem::create_directory(path));
+  EXPECT_EQ(checkpoint(""), "EIO");
+  ASSERT_TRUE(std::filesystem::remove(path));
+  ASSERT_EQ(checkpoint(""), "Checkpointed.");
+  EXPECT_TRUE(std::filesystem::is_regular_file(path));
+}
+
 TEST_F(ReplicaCopyTest, TruncateRequiresWriteAndAnExactPrefixFrame) {
   const auto truncate = MessageType::TruncateFile;
   EXPECT_EQ(request(truncate, {}, 1001), "Access denied");

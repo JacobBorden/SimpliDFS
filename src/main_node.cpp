@@ -150,7 +150,7 @@ int main(int argc, char *argv[]) {
   }
 
   try {
-    Node node(nodeName, port, opts.compressionLevel, algo);
+    Node node(nodeName, port, opts.compressionLevel, algo, statePath);
     Logger::getInstance().log(LogLevel::INFO,
                               "Node object '" + nodeName +
                                   "' created. Compression level " +
@@ -196,7 +196,7 @@ int main(int argc, char *argv[]) {
                               "Node " + nodeName +
                                   " registration attempt completed.");
 
-    // One writer owns both periodic and final saves for the lifetime of node.
+    // The filesystem lock serializes these saves with replica checkpoints.
     auto checkpoint = [&](const char *phase) {
       try {
         if (node.saveState(statePath))

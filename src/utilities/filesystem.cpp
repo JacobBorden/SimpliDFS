@@ -151,8 +151,13 @@ std::string FileSystem::readFile(const std::string &_pFilename) {
 }
 
 FileSystem::ReadResult
-FileSystem::readFileWithStatus(const std::string &_pFilename) {
-  std::unique_lock<std::mutex> lock(_Mutex);
+FileSystem::readFileWithStatus(const std::string &filename) {
+  std::lock_guard lock(_Mutex);
+  return readFileLocked(filename);
+}
+
+FileSystem::ReadResult
+FileSystem::readFileLocked(const std::string &_pFilename) {
   if (!_Files.count(_pFilename)) {
     Logger::getInstance().log(
         LogLevel::ERROR, "Attempted to read non-existent file: " + _pFilename);
@@ -161,7 +166,8 @@ FileSystem::readFileWithStatus(const std::string &_pFilename) {
 
   try {
     const std::vector<std::byte> &compressedData = _Files.at(_pFilename);
-    if (compressedData.empty() && getXattr(_pFilename, "user.cid").empty()) {
+    if (compressedData.empty() &&
+        getXattrLocked(_pFilename, "user.cid").empty()) {
       // If it's an empty file created by createFile, it has no xattrs and empty
       // data.
       Logger::getInstance().log(LogLevel::INFO,
@@ -170,11 +176,12 @@ FileSystem::readFileWithStatus(const std::string &_pFilename) {
     }
 
     // 1. Retrieve metadata
-    std::string cid = getXattr(_pFilename, "user.cid");
-    std::string nonce_str = getXattr(_pFilename, "user.nonce");
-    std::string original_size_str = getXattr(_pFilename, "user.original_size");
+    std::string cid = getXattrLocked(_pFilename, "user.cid");
+    std::string nonce_str = getXattrLocked(_pFilename, "user.nonce");
+    std::string original_size_str =
+        getXattrLocked(_pFilename, "user.original_size");
     std::string encrypted_size_str =
-        getXattr(_pFilename, "user.encrypted_size");
+        getXattrLocked(_pFilename, "user.encrypted_size");
 
     if (cid.empty() || nonce_str.empty() || original_size_str.empty() ||
         encrypted_size_str.empty()) {
@@ -303,8 +310,7 @@ bool FileSystem::renameFile(const std::string &_pOldFilename,
 void FileSystem::setXattr(const std::string &filename,
                           const std::string &attrName,
                           const std::string &attrValue) {
-  // This function is called internally by writeFile which already holds the
-  // lock and ensures file exists in _Files.
+  std::lock_guard lock(_Mutex);
   if (_Files.find(filename) == _Files.end()) {
     // This check is a safeguard. Under normal operation by writeFile, file
     // should exist.
@@ -320,8 +326,12 @@ void FileSystem::setXattr(const std::string &filename,
 
 std::string FileSystem::getXattr(const std::string &filename,
                                  const std::string &attrName) {
-  // This function is called internally by readFile which already holds the
-  // lock.
+  std::lock_guard lock(_Mutex);
+  return getXattrLocked(filename, attrName);
+}
+
+std::string FileSystem::getXattrLocked(const std::string &filename,
+                                       const std::string &attrName) const {
   auto it = _FileXattrs.find(filename);
   if (it != _FileXattrs.end()) {
     auto attrIt = it->second.find(attrName);
@@ -572,13 +582,55 @@ bool FileSystem::snapshotExportCar(const std::string &name,
 }
 
 bool FileSystem::saveState(const std::string &path) const {
-  std::lock_guard<std::mutex> lock(_Mutex);
+  std::lock_guard lock(_Mutex);
+  return saveStateLocked(path);
+}
+
+bool FileSystem::checkpointReplica(const std::string &path,
+                                   const std::string &filename,
+                                   std::uint64_t size, const std::string &cid) {
+  std::lock_guard lock(_Mutex);
+  const auto replica = readFileLocked(filename);
+  if (replica.error || replica.data.size() != size || cid.empty())
+    return false;
+
+  // The read verified the stored CID against decrypted bytes. A newly
+  // created empty file has no attributes until its first write.
+  const auto verified = replica.data.empty()
+                            ? BlockIO().finalize_hashed().cid
+                            : getXattrLocked(filename, "user.cid");
+  return verified == cid && saveStateLocked(path);
+}
+
+namespace {
+// A checkpoint replaces the whole node. Even an unrelated file with missing
+// attributes would make the requested replica unavailable after restart.
+bool restorableEntry(
+    bool empty, const std::unordered_map<std::string, std::string> *attrs) {
+  if (empty)
+    return !attrs || !attrs->count("user.cid");
+  if (!attrs)
+    return false;
+  for (const auto *key : {"user.cid", "user.nonce", "user.original_size",
+                          "user.encrypted_size"}) {
+    const auto value = attrs->find(key);
+    if (value == attrs->end() || value->second.empty())
+      return false;
+  }
+  return true;
+}
+} // namespace
+
+bool FileSystem::saveStateLocked(const std::string &path) const {
   YAML::Node root;
   for (const auto &[name, data] : _Files) {
     std::string encoded = cppcodec::base64_rfc4648::encode(
         reinterpret_cast<const unsigned char *>(data.data()), data.size());
     root["files"][name] = encoded;
     auto it = _FileXattrs.find(name);
+    if (!restorableEntry(data.empty(),
+                         it == _FileXattrs.end() ? nullptr : &it->second))
+      return false;
     if (it != _FileXattrs.end()) {
       YAML::Node xn;
       for (const auto &[k, v] : it->second) {
@@ -676,19 +728,10 @@ bool FileSystem::loadState(const std::string &path) {
     // A truncation between the files and xattrs sections can still parse.
     for (const auto &[name, content] : files) {
       const auto attrs = attributes.find(name);
-      if (content.empty()) {
-        if (attrs != attributes.end() && attrs->second.count("user.cid"))
-          return false;
-        continue;
-      }
-      if (attrs == attributes.end())
+      if (!restorableEntry(content.empty(), attrs == attributes.end()
+                                                ? nullptr
+                                                : &attrs->second))
         return false;
-      for (const auto *key : {"user.cid", "user.nonce", "user.original_size",
-                              "user.encrypted_size"}) {
-        const auto value = attrs->second.find(key);
-        if (value == attrs->second.end() || value->second.empty())
-          return false;
-      }
     }
   }
 

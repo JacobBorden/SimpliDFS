@@ -45,6 +45,7 @@ private:
                              ///< listen for incoming connections.
   FileSystem fileSystem;     ///< Local file system manager for this node.
   SimpliDFS::RBACPolicy rbacPolicy; ///< Access control policy loaded from YAML.
+  const std::string checkpointPath;
   bool hotCacheMode{false};
   std::string hotCacheSnapshotName;
   std::vector<std::string> hotCacheDeltas;
@@ -170,12 +171,15 @@ public:
    * @brief Constructs a Node object.
    * @param name The unique name (identifier) for this node.
    * @param port The port number on which this node's server should listen.
+   * @param statePath Private checkpoint destination, fixed before serving.
+   * An empty path disables on-demand replica checkpoints.
    */
   Node(const std::string &name, int port, int compression_level = 1,
        BlockIO::CipherAlgorithm cipher_algo =
-           BlockIO::CipherAlgorithm::XCHACHA20_POLY1305)
+           BlockIO::CipherAlgorithm::XCHACHA20_POLY1305,
+       const std::string &statePath = {})
       : nodeName(name), server(port),
-        fileSystem(compression_level, cipher_algo) {
+        fileSystem(compression_level, cipher_algo), checkpointPath(statePath) {
     const bool policyLoaded = rbacPolicy.loadFromFile("rbac_policy.yaml");
     std::cerr << "Node " << nodeName
               << " RBAC policy path=rbac_policy.yaml loaded=" << policyLoaded
@@ -429,6 +433,21 @@ public:
         }
         server.Send("Truncated.", client);
         recordSnapshotDelta();
+        break;
+      }
+      case MessageType::CheckpointReplica: {
+        if (!allowed("write") || !allowed("read"))
+          break;
+        bool saved = false;
+        try {
+          saved =
+              !checkpointPath.empty() &&
+              fileSystem.checkpointReplica(checkpointPath, message._Filename,
+                                           message._Size, message._Content);
+        } catch (...) {
+          // Serialization errors may contain private checkpoint data.
+        }
+        server.Send(saved ? "Checkpointed." : "EIO", client);
         break;
       }
       case MessageType::ReadReplica: {

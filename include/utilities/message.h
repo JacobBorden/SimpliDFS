@@ -95,7 +95,10 @@ enum class MessageType {
   /// Snapshot delta from edge node during hot-cache mode
   SnapshotDelta,
   /// Reply with one status frame, followed only on "OK" by a raw data frame.
-  ReadReplica
+  ReadReplica,
+  /// _Filename, _Size and _Content identify the exact stored file, byte count
+  /// and CID. Only "Checkpointed." confirms a synced local node checkpoint.
+  CheckpointReplica
 };
 
 /**

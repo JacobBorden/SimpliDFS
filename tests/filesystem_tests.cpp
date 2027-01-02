@@ -438,6 +438,48 @@ TEST_F(NodeCheckpointTest, ReplacesWholeFileAndRestoresBinaryAttributes) {
             fs.getXattr("data", "user.cid"));
 }
 
+TEST_F(NodeCheckpointTest, RequiresReadableReplicaWithExactSizeAndCid) {
+  const auto seed = fs.getXattr("data", "user.cid");
+  ASSERT_TRUE(fs.writeFile("data", "live"));
+  const auto cid = fs.getXattr("data", "user.cid");
+  ASSERT_FALSE(cid.empty());
+  EXPECT_FALSE(fs.checkpointReplica(path, "missing", 4, cid));
+  EXPECT_FALSE(fs.checkpointReplica(path, "data", 4, ""));
+  EXPECT_FALSE(fs.checkpointReplica(path, "data", 4, seed));
+  EXPECT_FALSE(fs.checkpointReplica(path, "data", 3, cid));
+  EXPECT_FALSE(fs.checkpointReplica(path, "data", 5, cid));
+
+  // Matching attributes alone cannot prove that the data is readable.
+  fs.setXattr("data", "user.cid", seed);
+  EXPECT_FALSE(fs.checkpointReplica(path, "data", 4, seed));
+  FileSystem restored;
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_EQ(restored.readFile("data"), "seed");
+  fs.setXattr("data", "user.cid", cid);
+  ASSERT_TRUE(fs.checkpointReplica(path, "data", 4, cid));
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_EQ(restored.readFile("data"), "live");
+  expectOnlyCheckpoint();
+}
+
+TEST_F(NodeCheckpointTest, RefusesCheckpointThatRestoreWouldReject) {
+  const auto cid = fs.getXattr("data", "user.cid");
+  ASSERT_TRUE(fs.createFile("other"));
+  fs.setXattr("other", "user.cid", "");
+  EXPECT_FALSE(fs.checkpointReplica(path, "data", 4, cid));
+  ASSERT_TRUE(fs.writeFile("other", "valid"));
+  const auto nonce = fs.getXattr("other", "user.nonce");
+  fs.setXattr("other", "user.nonce", "");
+  EXPECT_FALSE(fs.checkpointReplica(path, "data", 4, cid));
+  FileSystem restored;
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_FALSE(restored.fileExists("other"));
+  fs.setXattr("other", "user.nonce", nonce);
+  ASSERT_TRUE(fs.checkpointReplica(path, "data", 4, cid));
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_EQ(restored.readFile("other"), "valid");
+}
+
 TEST_F(NodeCheckpointTest, ShortWritePreservesPreviousGeneration) {
   ASSERT_TRUE(fs.writeFile("data", "replacement"));
   // Restrict just the child. The first write can transfer eight bytes, then

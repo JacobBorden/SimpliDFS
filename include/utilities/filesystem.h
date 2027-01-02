@@ -5,6 +5,7 @@
 #include "utilities/audit_log.hpp"
 #include "utilities/blockio.hpp" // For CipherAlgorithm
 #include <cstddef>               // Required for std::byte
+#include <cstdint>
 #include <mutex>                 // Required for std::mutex and std::unique_lock
 #include <string>
 #include <unordered_map>
@@ -173,11 +174,24 @@ public:
   /// True requires a synced file and parent directory. On failure after rename,
   /// the complete new checkpoint may already be visible.
   bool saveState(const std::string &path) const;
+
+  /// Thread-safe. Verify the physical bytes and publish the whole node under
+  /// one lock. Requires an exact size and CID, without implicit zero padding.
+  /// Same I/O and exception semantics as saveState. No cluster-wide guarantee.
+  bool checkpointReplica(const std::string &path, const std::string &filename,
+                         std::uint64_t size, const std::string &cid);
+
   /// Thread-safe. False on I/O or invalid structure. YAML and Base64 decoding
   /// errors can throw. Failed restores preserve the live files and attributes.
   bool loadState(const std::string &path);
 
 private:
+  // Callers must hold _Mutex through verification and publication.
+  ReadResult readFileLocked(const std::string &filename);
+  bool saveStateLocked(const std::string &path) const;
+  std::string getXattrLocked(const std::string &filename,
+                             const std::string &attrName) const;
+
   /**
    * @brief In-memory storage for files, mapping filename to its content (now
    * binary).
