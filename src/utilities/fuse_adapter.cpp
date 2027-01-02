@@ -3,17 +3,18 @@
 #include "utilities/logger.h"
 #include "utilities/message.h" // For Message, MessageType
 #include "utilities/metrics.h"
+#include "utilities/replica_read.h"
 // Standard C++ headers
 #include <algorithm> // For std::min
 #include <atomic>
 #include <chrono>  // For std::chrono::*
 #include <iomanip> // For std::put_time
 #include <iostream> // For std::cerr, std::endl (better than fprintf to stderr for C++)
+#include <limits>
 #include <memory>
 #include <sstream>   // For std::ostringstream, std::istringstream
 #include <stdexcept> // For std::stoi, std::invalid_argument, std::out_of_range
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 // Standard C headers
@@ -146,16 +147,6 @@ static std::unordered_map<
     g_extent_locks;
 static std::mutex g_extent_lock_map_mutex;
 
-/// Append buffers and related state for batching O_APPEND writes
-static std::unordered_map<std::string, std::string> g_append_buffers;
-static std::mutex g_append_buffers_mutex;
-static std::atomic<bool> g_flush_thread_running{false};
-static std::thread g_flush_thread;
-static SimpliDfsFuseData *g_global_fuse_data{nullptr};
-
-static bool ensure_metadata_connection_locked(SimpliDfsFuseData *data);
-static std::shared_ptr<std::mutex> get_file_lock(const std::string &path);
-
 /** Obtain or create a mutex for a given extent. */
 static std::shared_ptr<std::mutex> get_extent_mutex(const std::string &path,
                                                     int64_t index) {
@@ -183,86 +174,6 @@ public:
 private:
   std::vector<std::unique_lock<std::mutex>> _locks;
 };
-
-/**
- * Flush queued append data for a single file.
- * This is called periodically by the flush thread and by fsync/release.
- */
-static void flush_append_buffer(const std::string &path) {
-  std::string data;
-  {
-    std::lock_guard<std::mutex> g(g_append_buffers_mutex);
-    auto it = g_append_buffers.find(path);
-    if (it == g_append_buffers.end() || it->second.empty())
-      return;
-    data.swap(it->second);
-  }
-  if (!g_global_fuse_data || !g_global_fuse_data->metadata_client)
-    return;
-  std::lock_guard<std::mutex> meta_lock(
-      g_global_fuse_data->metadata_client_mutex);
-  if (!ensure_metadata_connection_locked(g_global_fuse_data))
-    return;
-  auto file_lock = get_file_lock(path);
-  std::lock_guard<std::mutex> file_guard(*file_lock);
-
-  size_t old_len = 0;
-  Message attr_req_len;
-  attr_req_len._Type = MessageType::GetAttr;
-  attr_req_len._Path = path;
-  std::string ser_attr_req_len = Message::Serialize(attr_req_len);
-  if (g_global_fuse_data->metadata_client->Send(ser_attr_req_len.c_str())) {
-    std::vector<char> len_vec = g_global_fuse_data->metadata_client->Receive();
-    if (!len_vec.empty()) {
-      Message len_res =
-          Message::Deserialize(std::string(len_vec.begin(), len_vec.end()));
-      if (len_res._ErrorCode == 0) {
-        old_len = static_cast<size_t>(len_res._Size);
-      }
-    }
-  }
-
-  Message req_msg;
-  req_msg._Type = MessageType::WriteFile;
-  req_msg._Path = path;
-  req_msg._Offset = static_cast<int64_t>(old_len);
-  req_msg._Size = data.size();
-  req_msg._Data = data;
-  try {
-    std::string serialized_req = Message::Serialize(req_msg);
-    g_global_fuse_data->metadata_client->Send(serialized_req.c_str());
-    (void)g_global_fuse_data->metadata_client->Receive();
-  } catch (...) {
-    // Errors are logged in the write path; ignore here for brevity
-  }
-}
-
-/** Periodically flush all append buffers. */
-static void flush_thread_func() {
-  while (g_flush_thread_running.load()) {
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-    std::vector<std::string> paths;
-    {
-      std::lock_guard<std::mutex> g(g_append_buffers_mutex);
-      for (const auto &p : g_append_buffers)
-        paths.push_back(p.first);
-    }
-    for (const auto &p : paths) {
-      flush_append_buffer(p);
-    }
-  }
-}
-
-static void start_flush_thread() {
-  g_flush_thread_running.store(true);
-  g_flush_thread = std::thread(flush_thread_func);
-}
-
-static void stop_flush_thread() {
-  g_flush_thread_running.store(false);
-  if (g_flush_thread.joinable())
-    g_flush_thread.join();
-}
 
 static std::shared_ptr<std::mutex> get_file_lock(const std::string &path) {
   std::lock_guard<std::mutex> guard(g_lock_map_mutex);
@@ -443,9 +354,6 @@ int main(int argc, char *argv[]) {
 
   struct fuse_args args = FUSE_ARGS_INIT(new_argc, new_argv);
 
-  g_global_fuse_data = &fuse_data;
-  start_flush_thread();
-
   struct fuse_operations simpli_ops;
   memset(&simpli_ops, 0, sizeof(struct fuse_operations));
 
@@ -482,8 +390,6 @@ int main(int argc, char *argv[]) {
   }
 
   int fuse_ret = fuse_main(args.argc, args.argv, &simpli_ops, &fuse_data);
-
-  stop_flush_thread();
 
   std::cerr << getCurrentTimestamp()
             << " [FUSE_ADAPTER] DEBUG: fuse_main returned " << fuse_ret << "."
@@ -930,10 +836,6 @@ int simpli_open(const char *path, struct fuse_file_info *fi) {
               std::to_string(res_msg._ErrorCode) + " for " + path_str);
       return -res_msg._ErrorCode;
     }
-    // fi->fh is typically set by FUSE kernel module if not set by us and if
-    // open is successful. If we needed to set it (e.g. fi->fh =
-    // some_custom_handle;), this is where it would be. For now, we rely on
-    // FUSE's default fi->fh. If it's 0, that's problematic for map key.
 
     Logger::getInstance().log(
         LogLevel::DEBUG,
@@ -987,74 +889,41 @@ int simpli_open(const char *path, struct fuse_file_info *fi) {
       return -ENOENT; // Or ENODATA if more appropriate
     }
 
-    std::string first_node_addr_str;
-    std::istringstream iss_nodes(loc_res_msg._Data);
-    std::getline(iss_nodes, first_node_addr_str, ','); // Get the first address
-
-    if (first_node_addr_str.empty()) {
-      Logger::getInstance().log(LogLevel::ERROR,
-                                getCurrentTimestamp() +
-                                    " [FUSE_ADAPTER] simpli_open: Parsed empty "
-                                    "first node address for " +
-                                    path_str);
+    // Reads go through the metaserver, which verifies the file CID. A
+    // reachable secondary can satisfy the open without becoming a writer.
+    const bool readOnly = (fi->flags & (O_ACCMODE | O_TRUNC)) == O_RDONLY;
+    std::istringstream locations(loc_res_msg._Data);
+    std::string address;
+    std::unique_ptr<Networking::Client> client;
+    while (std::getline(locations, address, ',')) {
+      if (const auto endpoint = simplidfs::parseReplicaEndpoint(address)) {
+        try {
+          client = std::make_unique<Networking::Client>(endpoint->first.c_str(),
+                                                        endpoint->second);
+          break;
+        } catch (const std::exception &e) {
+          Logger::getInstance().log(
+              LogLevel::WARN, "[FUSE_ADAPTER] simpli_open: " + address +
+                                  " failed for " + path_str + ": " + e.what());
+        }
+      }
+      if (!readOnly)
+        break;
+    }
+    if (!client)
       return -EIO;
-    }
 
-    std::string node_ip;
-    int node_port;
-    if (!parse_ip_port(first_node_addr_str, node_ip, node_port)) {
-      Logger::getInstance().log(
-          LogLevel::ERROR,
-          getCurrentTimestamp() +
-              " [FUSE_ADAPTER] simpli_open: Failed to parse node address '" +
-              first_node_addr_str + "' for " + path_str);
-      return -EIO;
-    }
-
-    Logger::getInstance().log(LogLevel::INFO,
-                              getCurrentTimestamp() +
-                                  " [FUSE_ADAPTER] simpli_open: Attempting to "
-                                  "connect to storage node " +
-                                  node_ip + ":" + std::to_string(node_port) +
-                                  " for file " + path_str);
-    Networking::Client *storage_node_client = new Networking::Client();
-    if (!storage_node_client->InitClientSocket() ||
-        !storage_node_client->CreateClientTCPSocket(node_ip.c_str(),
-                                                    node_port) ||
-        !storage_node_client->ConnectClientSocket()) {
-      Logger::getInstance().log(LogLevel::ERROR,
-                                getCurrentTimestamp() +
-                                    " [FUSE_ADAPTER] simpli_open: Failed to "
-                                    "connect to storage node " +
-                                    node_ip + ":" + std::to_string(node_port) +
-                                    " for " + path_str);
-      delete storage_node_client;
-      return -EHOSTUNREACH; // Or EIO
-    }
-
-    Logger::getInstance().log(LogLevel::INFO,
-                              getCurrentTimestamp() +
-                                  " [FUSE_ADAPTER] simpli_open: Successfully "
-                                  "connected to storage node " +
-                                  node_ip + ":" + std::to_string(node_port));
-
-    // Assign a unique file handle and store the connection
-    fi->fh = g_next_fh.fetch_add(1, std::memory_order_relaxed);
-
-    StorageNodeClient snc;
-    snc.client = storage_node_client;
-    snc.path = path_str;
-
+    const auto handle = g_next_fh.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> storage_lock(
         data->active_storage_clients_mutex);
-    data->active_storage_clients[fi->fh] = snc;
-
-    Logger::getInstance().log(
-        LogLevel::DEBUG,
-        getCurrentTimestamp() +
-            " [FUSE_ADAPTER] simpli_open: Successfully opened " + path_str +
-            " and connected to storage node.");
-    return 0; // Success
+    if (!data->active_storage_clients
+             .emplace(handle, StorageNodeClient{client.get(), path_str})
+             .second)
+      return -EIO;
+    // simpli_release owns the connection only after successful insertion.
+    client.release();
+    fi->fh = handle;
+    return 0;
   } catch (const std::exception &e) {
     Logger::getInstance().log(
         LogLevel::ERROR, getCurrentTimestamp() +
@@ -1489,50 +1358,42 @@ int simpli_write(const char *path, const char *buf, size_t size, off_t offset,
   if (size == 0)
     return 0;
 
-  size_t old_len = 0;
-  {
-    Message attr_req_len;
-    attr_req_len._Type = MessageType::GetAttr;
-    attr_req_len._Path = path_str;
-    std::string ser_attr_req_len = Message::Serialize(attr_req_len);
-    if (data->metadata_client->Send(ser_attr_req_len.c_str())) {
-      std::vector<char> len_vec = data->metadata_client->Receive();
-      if (!len_vec.empty()) {
-        Message len_res =
-            Message::Deserialize(std::string(len_vec.begin(), len_vec.end()));
-        if (len_res._ErrorCode == 0) {
-          old_len = static_cast<size_t>(len_res._Size);
-        }
-      }
-    }
-  }
-  Logger::trace("WRITE  path=%s  size=%zu  offset=%jd  flags=%x  old_len=%zu",
-                path_str.c_str(), size, static_cast<intmax_t>(offset),
-                fi ? fi->flags : 0, old_len);
-
-  off_t effective_offset = offset;
-  if (fi && (fi->flags & O_APPEND)) {
-    // Queue append data for periodic flush instead of immediate write
-    {
-      std::lock_guard<std::mutex> g(g_append_buffers_mutex);
-      g_append_buffers[path_str].append(buf, size);
-    }
-    return static_cast<int>(size);
-  }
-
-  ExtentLockGuard ext_guard(path_str, effective_offset, size);
-
-  Message req_msg;
-  // Use legacy WriteFile message type expected by the current metaserver
-  // implementation. The newer MessageType::Write is not yet supported
-  // server-side, which caused "unknown message" errors during FUSE tests.
-  req_msg._Type = MessageType::WriteFile;
-  req_msg._Path = path_str;
-  req_msg._Offset = static_cast<int64_t>(effective_offset);
-  req_msg._Size = static_cast<uint64_t>(size);
-  req_msg._Data.assign(buf, size);
-
+  const bool append = fi && (fi->flags & O_APPEND);
   try {
+    off_t effective_offset = offset;
+    if (append) {
+      // Keep EOF lookup and WriteFile under the same mount-local locks.
+      Message attr_request;
+      attr_request._Type = MessageType::GetAttr;
+      attr_request._Path = path_str;
+      if (!data->metadata_client->Send(
+              Message::Serialize(attr_request).c_str()))
+        return -EIO;
+      const auto reply = data->metadata_client->Receive();
+      if (reply.empty())
+        return -EIO;
+      const Message attributes =
+          Message::Deserialize(std::string(reply.begin(), reply.end()));
+      if (attributes._Type != MessageType::GetAttrResponse)
+        return -EIO;
+      if (attributes._ErrorCode != 0)
+        return -attributes._ErrorCode;
+      const auto max_offset =
+          static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+      if (attributes._Size > max_offset || size > max_offset - attributes._Size)
+        return -EFBIG;
+      effective_offset = static_cast<off_t>(attributes._Size);
+    }
+
+    ExtentLockGuard ext_guard(path_str, effective_offset, size);
+
+    Message req_msg;
+    req_msg._Type = MessageType::WriteFile;
+    req_msg._Path = path_str;
+    req_msg._Offset = static_cast<int64_t>(effective_offset);
+    req_msg._Size = static_cast<uint64_t>(size);
+    req_msg._Data.assign(buf, size);
+
     std::string serialized_req = Message::Serialize(req_msg);
     if (!data->metadata_client->Send(serialized_req.c_str())) {
       Logger::getInstance().log(LogLevel::ERROR,
@@ -1555,6 +1416,8 @@ int simpli_write(const char *path, const char *buf, size_t size, off_t offset,
     std::string serialized_res(received_vector.begin(), received_vector.end());
     Message res_msg = Message::Deserialize(serialized_res);
 
+    if (append && res_msg._Type != MessageType::WriteResponse)
+      return -EIO;
     if (res_msg._ErrorCode != 0) {
       Logger::getInstance().log(
           LogLevel::DEBUG,
@@ -1563,6 +1426,8 @@ int simpli_write(const char *path, const char *buf, size_t size, off_t offset,
               std::to_string(res_msg._ErrorCode) + " for " + path_str);
       return -res_msg._ErrorCode;
     }
+    if (append && res_msg._Size != size)
+      return -EIO;
     ssize_t bytes_written = static_cast<ssize_t>(res_msg._Size);
     Logger::getInstance().log(
         LogLevel::DEBUG,
@@ -1874,8 +1739,6 @@ int simpli_release(const char *path, struct fuse_file_info *fi) {
                             std::to_string(fi->fh) + " path: " + path_str);
   }
 
-  flush_append_buffer(path_str);
-
   // Note: The metadata server "close" or "release" message is not sent here.
   // This is typically handled by FUSE if direct_io is not used, or can be added
   // if specific server-side release actions are needed. For many distributed
@@ -1906,7 +1769,8 @@ int simpli_utimens(const char *path, const struct timespec tv[2],
 int simpli_fsync(const char *path, int datasync, struct fuse_file_info *fi) {
   (void)datasync;
   (void)fi;
-  std::string path_str(path);
-  flush_append_buffer(path_str);
-  return 0;
+  (void)path;
+  // Neither data nor metadata persistence is confirmed by a write reply.
+  // FUSE treats ENOSYS as success, including on subsequent sync requests.
+  return -EOPNOTSUPP;
 }

@@ -38,10 +38,11 @@ typedef const char* PCSTR;
 #endif
 
 #include <iostream>
+#include <memory>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
 #include <string>
 #include <vector>
-#include <openssl/ssl.h>
-#include <openssl/err.h>
 
 namespace Networking {
 
@@ -142,12 +143,12 @@ WSADATA wsaData;
 
 // Address information for the client socket.
 addrinfo addressInfo;
-addrinfo* hostAddressInfo;
+// Keep resolver storage alive for address queries, including after disconnect.
+std::shared_ptr<addrinfo> hostAddressInfo;
 
-    bool useTLS = false;              ///< Whether TLS is enabled
-    SSL_CTX* sslCtx = nullptr;        ///< TLS context
-    SSL* ssl = nullptr;               ///< TLS session
-
+bool useTLS = false;       ///< Whether TLS is enabled
+SSL_CTX *sslCtx = nullptr; ///< TLS context
+SSL *ssl = nullptr;        ///< TLS session
 };
 
 }

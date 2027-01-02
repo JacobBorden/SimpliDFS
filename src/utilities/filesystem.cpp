@@ -1,6 +1,7 @@
 #include "utilities/filesystem.h"
 #include "utilities/audit_log.hpp"
 #include "utilities/blockio.hpp" // Already in .h, but good for explicitness or if .h changes
+#include "utilities/checkpoint.hpp"
 #include "utilities/chunk_store.hpp"
 #include "utilities/cid_utils.hpp" // For digest_to_cid, though BlockIO handles it internally
 #include "utilities/key_manager.hpp"
@@ -11,12 +12,19 @@
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm> // For std::copy, std::transform
-#include <cstddef>   // For std::byte
-#include <fstream>   // For file output
-#include <iterator>  // For std::back_inserter
+#include <cerrno>
+#include <cstddef> // For std::byte
+#include <cstdio>
+#include <cstdlib>
+#include <fcntl.h>
+#include <fstream>  // For file output
+#include <iterator> // For std::back_inserter
 #include <map>
 #include <stdexcept> // For std::runtime_error
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
 #include <vector>
 
 // Helper function to convert string to vector<byte>
@@ -99,66 +107,81 @@ bool FileSystem::writeFile(const std::string &_pFilename,
     std::vector<std::byte> compressedData =
         localBlockIO.compress_data(encryptedData);
 
-    // 6. Store compressed data
-    _Files[_pFilename] = compressedData;
+    // Stage the metadata before replacing either half of an existing file.
+    // Even a failed replica write must leave the previous ciphertext readable.
+    auto previous = _FileXattrs.find(_pFilename);
+    decltype(_FileXattrs)::mapped_type attrs;
+    if (previous != _FileXattrs.end())
+      attrs = previous->second;
+    attrs["user.cid"] = cid;
+    attrs["user.nonce"] = std::string(nonce.begin(), nonce.end());
+    attrs["user.original_size"] = std::to_string(rawData.size());
+    attrs["user.encrypted_size"] = std::to_string(encryptedData.size());
 
-    // 7. Store metadata
-    setXattr(_pFilename, "user.cid", cid);
-    // Convert nonce to a string for storage (e.g., hex or base64, here simple
-    // char conversion)
-    std::string nonce_str;
-    nonce_str.reserve(nonce.size());
-    for (unsigned char uc : nonce) {
-      nonce_str.push_back(static_cast<char>(uc));
-    } // Simple byte to char
-    setXattr(_pFilename, "user.nonce", nonce_str);
-    setXattr(_pFilename, "user.original_size", std::to_string(rawData.size()));
-    setXattr(_pFilename, "user.encrypted_size",
-             std::to_string(encryptedData.size()));
-
-    Logger::getInstance().log(LogLevel::INFO,
-                              "File written with encryption/compression: " +
-                                  _pFilename + ", CID: " + cid);
-    AuditLog::getInstance().recordWrite(_pFilename);
-    updateStorageMetric();
+    auto &stored = _Files.at(_pFilename);
+    auto [entry, inserted] = _FileXattrs.try_emplace(_pFilename);
+    stored.swap(compressedData);
+    entry->second.swap(attrs);
+    try {
+      Logger::getInstance().log(LogLevel::INFO,
+                                "File written with encryption/compression: " +
+                                    _pFilename + ", CID: " + cid);
+      AuditLog::getInstance().recordWrite(_pFilename);
+      updateStorageMetric();
+    } catch (...) {
+      stored.swap(compressedData);
+      if (inserted)
+        _FileXattrs.erase(entry);
+      else
+        entry->second.swap(attrs);
+      throw;
+    }
     return true;
 
   } catch (const std::exception &e) {
     Logger::getInstance().log(LogLevel::ERROR,
                               "FileSystem::writeFile failed for " + _pFilename +
                                   ": " + e.what());
-    // Potentially revert changes or mark file as corrupted if partial write
-    // occurred. For now, just return false. If _Files[_pFilename] was updated,
-    // it might hold partial data. A robust implementation might remove
-    // _Files[_pFilename] or store its old value.
     return false;
   }
 }
 
 std::string FileSystem::readFile(const std::string &_pFilename) {
-  std::unique_lock<std::mutex> lock(_Mutex);
+  return readFileWithStatus(_pFilename).data;
+}
+
+FileSystem::ReadResult
+FileSystem::readFileWithStatus(const std::string &filename) {
+  std::lock_guard lock(_Mutex);
+  return readFileLocked(filename);
+}
+
+FileSystem::ReadResult
+FileSystem::readFileLocked(const std::string &_pFilename) {
   if (!_Files.count(_pFilename)) {
     Logger::getInstance().log(
         LogLevel::ERROR, "Attempted to read non-existent file: " + _pFilename);
-    return "";
+    return {ENOENT, {}};
   }
 
   try {
     const std::vector<std::byte> &compressedData = _Files.at(_pFilename);
-    if (compressedData.empty() && getXattr(_pFilename, "user.cid").empty()) {
+    if (compressedData.empty() &&
+        getXattrLocked(_pFilename, "user.cid").empty()) {
       // If it's an empty file created by createFile, it has no xattrs and empty
       // data.
       Logger::getInstance().log(LogLevel::INFO,
                                 "File read (empty, as created): " + _pFilename);
-      return "";
+      return {0, {}};
     }
 
     // 1. Retrieve metadata
-    std::string cid = getXattr(_pFilename, "user.cid");
-    std::string nonce_str = getXattr(_pFilename, "user.nonce");
-    std::string original_size_str = getXattr(_pFilename, "user.original_size");
+    std::string cid = getXattrLocked(_pFilename, "user.cid");
+    std::string nonce_str = getXattrLocked(_pFilename, "user.nonce");
+    std::string original_size_str =
+        getXattrLocked(_pFilename, "user.original_size");
     std::string encrypted_size_str =
-        getXattr(_pFilename, "user.encrypted_size");
+        getXattrLocked(_pFilename, "user.encrypted_size");
 
     if (cid.empty() || nonce_str.empty() || original_size_str.empty() ||
         encrypted_size_str.empty()) {
@@ -224,13 +247,13 @@ std::string FileSystem::readFile(const std::string &_pFilename) {
                                   _pFilename + ", CID: " + cid);
 
     // 6. Convert decrypted data to string and return
-    return bytes_to_string(decryptedRawData);
+    return {0, bytes_to_string(decryptedRawData)};
 
   } catch (const std::exception &e) {
     Logger::getInstance().log(LogLevel::ERROR,
                               "FileSystem::readFile failed for " + _pFilename +
                                   ": " + e.what());
-    return ""; // Return empty string on error
+    return {EIO, {}};
   }
 }
 
@@ -287,8 +310,7 @@ bool FileSystem::renameFile(const std::string &_pOldFilename,
 void FileSystem::setXattr(const std::string &filename,
                           const std::string &attrName,
                           const std::string &attrValue) {
-  // This function is called internally by writeFile which already holds the
-  // lock and ensures file exists in _Files.
+  std::lock_guard lock(_Mutex);
   if (_Files.find(filename) == _Files.end()) {
     // This check is a safeguard. Under normal operation by writeFile, file
     // should exist.
@@ -304,8 +326,12 @@ void FileSystem::setXattr(const std::string &filename,
 
 std::string FileSystem::getXattr(const std::string &filename,
                                  const std::string &attrName) {
-  // This function is called internally by readFile which already holds the
-  // lock.
+  std::lock_guard lock(_Mutex);
+  return getXattrLocked(filename, attrName);
+}
+
+std::string FileSystem::getXattrLocked(const std::string &filename,
+                                       const std::string &attrName) const {
   auto it = _FileXattrs.find(filename);
   if (it != _FileXattrs.end()) {
     auto attrIt = it->second.find(attrName);
@@ -556,13 +582,55 @@ bool FileSystem::snapshotExportCar(const std::string &name,
 }
 
 bool FileSystem::saveState(const std::string &path) const {
-  std::lock_guard<std::mutex> lock(_Mutex);
+  std::lock_guard lock(_Mutex);
+  return saveStateLocked(path);
+}
+
+bool FileSystem::checkpointReplica(const std::string &path,
+                                   const std::string &filename,
+                                   std::uint64_t size, const std::string &cid) {
+  std::lock_guard lock(_Mutex);
+  const auto replica = readFileLocked(filename);
+  if (replica.error || replica.data.size() != size || cid.empty())
+    return false;
+
+  // The read verified the stored CID against decrypted bytes. A newly
+  // created empty file has no attributes until its first write.
+  const auto verified = replica.data.empty()
+                            ? BlockIO().finalize_hashed().cid
+                            : getXattrLocked(filename, "user.cid");
+  return verified == cid && saveStateLocked(path);
+}
+
+namespace {
+// A checkpoint replaces the whole node. Even an unrelated file with missing
+// attributes would make the requested replica unavailable after restart.
+bool restorableEntry(
+    bool empty, const std::unordered_map<std::string, std::string> *attrs) {
+  if (empty)
+    return !attrs || !attrs->count("user.cid");
+  if (!attrs)
+    return false;
+  for (const auto *key : {"user.cid", "user.nonce", "user.original_size",
+                          "user.encrypted_size"}) {
+    const auto value = attrs->find(key);
+    if (value == attrs->end() || value->second.empty())
+      return false;
+  }
+  return true;
+}
+} // namespace
+
+bool FileSystem::saveStateLocked(const std::string &path) const {
   YAML::Node root;
   for (const auto &[name, data] : _Files) {
     std::string encoded = cppcodec::base64_rfc4648::encode(
         reinterpret_cast<const unsigned char *>(data.data()), data.size());
     root["files"][name] = encoded;
     auto it = _FileXattrs.find(name);
+    if (!restorableEntry(data.empty(),
+                         it == _FileXattrs.end() ? nullptr : &it->second))
+      return false;
     if (it != _FileXattrs.end()) {
       YAML::Node xn;
       for (const auto &[k, v] : it->second) {
@@ -573,43 +641,109 @@ bool FileSystem::saveState(const std::string &path) const {
       root["xattrs"][name] = xn;
     }
   }
-  std::ofstream out(path);
-  if (!out.is_open())
+  YAML::Emitter yaml;
+  yaml << root;
+  if (!yaml.good())
     return false;
-  out << root;
+  return simplidfs::detail::StagedCheckpoint(path, {yaml.c_str(), yaml.size()})
+      .publish();
+}
+
+namespace {
+bool readCheckpoint(const std::string &path, std::string &bytes) {
+  if (path.find('\0') != std::string::npos)
+    return false;
+  simplidfs::detail::CheckpointFd fd(
+      ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+  struct stat info{};
+  if (fd.get() < 0 || ::fstat(fd.get(), &info) != 0 || !S_ISREG(info.st_mode))
+    return false;
+
+  // A short read must not turn a valid YAML prefix into the whole checkpoint.
+  bytes.resize(info.st_size);
+  size_t offset = 0;
+  while (offset < bytes.size()) {
+    const auto count =
+        ::read(fd.get(), bytes.data() + offset, bytes.size() - offset);
+    if (count < 0 && errno == EINTR)
+      continue;
+    if (count <= 0)
+      return false;
+    offset += static_cast<size_t>(count);
+  }
   return true;
 }
 
+template <typename Map, typename Decode>
+bool decodeEntries(const YAML::Node &entries, Map &result, Decode decode) {
+  if (!entries.IsMap())
+    return false;
+  for (const auto &entry : entries) {
+    if (!entry.first.IsScalar() || !entry.second.IsScalar())
+      return false;
+    const auto &encoded = entry.second.Scalar();
+    if (encoded.find('\0') != std::string::npos)
+      return false;
+    auto bytes = cppcodec::base64_rfc4648::decode<std::string>(encoded);
+    if (!result.emplace(entry.first.Scalar(), decode(std::move(bytes))).second)
+      return false;
+  }
+  return true;
+}
+} // namespace
+
 bool FileSystem::loadState(const std::string &path) {
   std::lock_guard<std::mutex> lock(_Mutex);
-  std::ifstream in(path);
-  if (!in.is_open())
+  std::string bytes;
+  if (!readCheckpoint(path, bytes))
     return false;
-  YAML::Node root = YAML::Load(in);
-  _Files.clear();
-  _FileXattrs.clear();
-  if (root["files"]) {
-    for (auto it : root["files"]) {
-      std::string name = it.first.as<std::string>();
-      std::string enc = it.second.as<std::string>();
-      std::string bytes = cppcodec::base64_rfc4648::decode<std::string>(enc);
-      std::vector<std::byte> vec(bytes.size());
-      std::transform(bytes.begin(), bytes.end(), vec.begin(),
-                     [](char c) { return static_cast<std::byte>(c); });
-      _Files[name] = std::move(vec);
-    }
-  }
-  if (root["xattrs"]) {
-    for (auto it : root["xattrs"]) {
-      std::string name = it.first.as<std::string>();
-      for (auto xv : it.second) {
-        std::string enc = xv.second.as<std::string>();
-        std::string dec = cppcodec::base64_rfc4648::decode<std::string>(enc);
-        _FileXattrs[name][xv.first.as<std::string>()] = dec;
+
+  decltype(_Files) files;
+  decltype(_FileXattrs) attributes;
+  // The original writer emits zero bytes for a node with no files.
+  if (!bytes.empty()) {
+    const auto documents = YAML::LoadAll(bytes);
+    if (documents.size() != 1 || !documents.front().IsMap())
+      return false;
+    const auto &root = documents.front();
+    const auto data = root["files"];
+    const auto xattrs = root["xattrs"];
+    if (!data || root.size() != (xattrs ? 2U : 1U) ||
+        !decodeEntries(data, files, string_to_bytes))
+      return false;
+    if (xattrs) {
+      if (!xattrs.IsMap())
+        return false;
+      for (const auto &entry : xattrs) {
+        if (!entry.first.IsScalar())
+          return false;
+        const auto &name = entry.first.Scalar();
+        auto [attrs, inserted] = attributes.try_emplace(name);
+        if (!inserted || !files.count(name) ||
+            !decodeEntries(entry.second, attrs->second,
+                           [](std::string value) { return value; }))
+          return false;
       }
     }
+    // A truncation between the files and xattrs sections can still parse.
+    for (const auto &[name, content] : files) {
+      const auto attrs = attributes.find(name);
+      if (!restorableEntry(content.empty(), attrs == attributes.end()
+                                                ? nullptr
+                                                : &attrs->second))
+        return false;
+    }
   }
-  updateStorageMetric();
+
+  _Files.swap(files);
+  _FileXattrs.swap(attributes);
+  try {
+    updateStorageMetric();
+  } catch (...) {
+    _Files.swap(files);
+    _FileXattrs.swap(attributes);
+    throw;
+  }
   return true;
 }
 

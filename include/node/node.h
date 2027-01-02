@@ -18,10 +18,13 @@
 #include "utilities/message.h"
 #include "utilities/networkexception.h"
 #include "utilities/rbac.h"
+#include "utilities/replica_read.h"
 #include "utilities/server.h"
+#include <cerrno>
 #include <chrono> // Required for std::chrono
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -42,10 +45,30 @@ private:
                              ///< listen for incoming connections.
   FileSystem fileSystem;     ///< Local file system manager for this node.
   SimpliDFS::RBACPolicy rbacPolicy; ///< Access control policy loaded from YAML.
+  const std::string checkpointPath;
   bool hotCacheMode{false};
   std::string hotCacheSnapshotName;
   std::vector<std::string> hotCacheDeltas;
   bool lastHeartbeatSuccess{true};
+
+  // Both healing and requested copies must fail closed on legacy raw replies.
+  bool pullReplica(const std::string &filename, const std::string &address,
+                   uint32_t uid) {
+    const auto endpoint = simplidfs::parseReplicaEndpoint(address);
+    if (!endpoint)
+      return false;
+    try {
+      const auto &[ip, port] = *endpoint;
+      const auto data = simplidfs::readReplica(
+          ip, port, filename, simplidfs::ReadPolicy::RequireStatus, uid);
+      return fileSystem.writeFile(filename, data);
+    } catch (const std::exception &e) {
+      std::cerr << "[NODE " << nodeName << "] Replica copy from " << address
+                << " failed: " << e.what() << std::endl;
+      return false;
+    }
+  }
+
   void verifyLoop(const std::string &metaAddr, int metaPort,
                   int intervalSeconds) {
     while (true) {
@@ -65,6 +88,9 @@ private:
             if (!respVec.empty()) {
               Message resp = Message::Deserialize(
                   std::string(respVec.begin(), respVec.end()));
+              if (resp._Type != MessageType::GetFileNodeLocationsResponse ||
+                  resp._ErrorCode != 0)
+                continue;
               std::stringstream ss(resp._Data);
               std::string addr;
               while (std::getline(ss, addr, ',')) {
@@ -72,24 +98,10 @@ private:
                   continue;
                 if (addr == "127.0.0.1:" + std::to_string(server.GetPort()))
                   continue;
-                std::string ip = addr.substr(0, addr.find(':'));
-                int port = std::stoi(addr.substr(addr.find(':') + 1));
-                try {
-                  Networking::Client sc(ip.c_str(), port);
-                  Message rm;
-                  rm._Type = MessageType::ReadFile;
-                  rm._Filename = f;
-                  sc.Send(Message::Serialize(rm).c_str());
-                  std::vector<char> fileVec = sc.Receive();
-                  sc.Disconnect();
-                  if (!fileVec.empty()) {
-                    std::string data(fileVec.begin(), fileVec.end());
-                    fileSystem.writeFile(f, data);
-                    std::cout << "[NODE " << nodeName << "] Healed " << f
-                              << " from " << addr << std::endl;
-                    break;
-                  }
-                } catch (...) {
+                if (pullReplica(f, addr, req._Uid)) {
+                  std::cout << "[NODE " << nodeName << "] Healed " << f
+                            << " from " << addr << std::endl;
+                  break;
                 }
               }
             }
@@ -159,13 +171,19 @@ public:
    * @brief Constructs a Node object.
    * @param name The unique name (identifier) for this node.
    * @param port The port number on which this node's server should listen.
+   * @param statePath Private checkpoint destination, fixed before serving.
+   * An empty path disables on-demand replica checkpoints.
    */
   Node(const std::string &name, int port, int compression_level = 1,
        BlockIO::CipherAlgorithm cipher_algo =
-           BlockIO::CipherAlgorithm::XCHACHA20_POLY1305)
+           BlockIO::CipherAlgorithm::XCHACHA20_POLY1305,
+       const std::string &statePath = {})
       : nodeName(name), server(port),
-        fileSystem(compression_level, cipher_algo) {
-    rbacPolicy.loadFromFile("rbac_policy.yaml");
+        fileSystem(compression_level, cipher_algo), checkpointPath(statePath) {
+    const bool policyLoaded = rbacPolicy.loadFromFile("rbac_policy.yaml");
+    std::cerr << "Node " << nodeName
+              << " RBAC policy path=rbac_policy.yaml loaded=" << policyLoaded
+              << std::endl;
   }
 
   /**
@@ -303,6 +321,17 @@ public:
    * included.
    */
   void handleClient(Networking::ClientConnection client) {
+    auto disconnect = [this](Networking::ClientConnection *connection) {
+      try {
+        server.DisconnectClient(*connection);
+      } catch (const std::exception &e) {
+        std::cerr << "Error disconnecting client: " << e.what() << std::endl;
+      }
+    };
+    // The server also disconnects on transport errors, so cleanup must be
+    // safe for an already closed connection.
+    std::unique_ptr<Networking::ClientConnection, decltype(disconnect)>
+        closeOnExit(&client, disconnect);
     try {
       std::vector<char> request_vector = server.Receive(client);
       if (request_vector.empty()) {
@@ -315,6 +344,9 @@ public:
 
       auto allowed = [&](const std::string &op) {
         if (!rbacPolicy.isAllowed(message._Uid, op)) {
+          std::cerr << "Node " << nodeName
+                    << " RBAC denied uid=" << message._Uid
+                    << " operation=" << op << std::endl;
           server.Send("Access denied", client);
           return false;
         }
@@ -389,12 +421,53 @@ public:
         }
         break;
       }
+      case MessageType::TruncateFile: {
+        if (!allowed("write"))
+          break;
+        // The metaserver supplies the verified physical prefix. Replace the
+        // entire existing file even when the prefix is empty.
+        if (message._Size != message._Content.size() ||
+            !fileSystem.writeFile(message._Filename, message._Content)) {
+          server.Send("EIO", client);
+          break;
+        }
+        server.Send("Truncated.", client);
+        recordSnapshotDelta();
+        break;
+      }
+      case MessageType::CheckpointReplica: {
+        if (!allowed("write") || !allowed("read"))
+          break;
+        bool saved = false;
+        try {
+          saved =
+              !checkpointPath.empty() &&
+              fileSystem.checkpointReplica(checkpointPath, message._Filename,
+                                           message._Size, message._Content);
+        } catch (...) {
+          // Serialization errors may contain private checkpoint data.
+        }
+        server.Send(saved ? "Checkpointed." : "EIO", client);
+        break;
+      }
+      case MessageType::ReadReplica: {
+        if (!allowed("read"))
+          break;
+        const auto result = fileSystem.readFileWithStatus(message._Filename);
+        if (result.error) {
+          server.Send(result.error == ENOENT ? "ENOENT" : "EIO", client);
+        } else {
+          server.Send("OK", client);
+          server.Send(result.data, client);
+        }
+        break;
+      }
       case MessageType::ReadFile: {
         if (!allowed("read"))
           break;
         std::string content = fileSystem.readFile(message._Filename);
         if (!content.empty()) {
-          server.Send(content.c_str(), client);
+          server.Send(content, client);
         } else {
           server.Send("Error: File not found.", client);
         }
@@ -440,60 +513,21 @@ public:
         break;
       }
       case MessageType::ReceiveFileCommand: {
-        std::string filenameToReceive = message._Filename;
-        std::string sourceNodeAddress = message._NodeAddress;
-        std::string targetNodeForConfirmation =
-            message
-                ._Content; // Original target node ID for logging/confirmation
-        std::cout << "[NODE " << nodeName << "] Receiving " << filenameToReceive
-                  << " from " << sourceNodeAddress << std::endl;
-        std::string ip =
-            sourceNodeAddress.substr(0, sourceNodeAddress.find(':'));
-        int port = std::stoi(
-            sourceNodeAddress.substr(sourceNodeAddress.find(':') + 1));
-        try {
-          Networking::Client sc(ip.c_str(), port);
-          Message r;
-          r._Type = MessageType::ReadFile;
-          r._Filename = filenameToReceive;
-          sc.Send(Message::Serialize(r).c_str());
-          std::vector<char> vec = sc.Receive();
-          sc.Disconnect();
-          if (!vec.empty()) {
-            std::string d(vec.begin(), vec.end());
-            fileSystem.writeFile(filenameToReceive, d);
-          }
-        } catch (...) {
-          std::cerr << "[NODE " << nodeName << "] Failed to receive file from "
-                    << sourceNodeAddress << std::endl;
-        }
-        server.Send("Receive command processed.", client);
+        if (!allowed("write"))
+          break;
+        const bool copied =
+            pullReplica(message._Filename, message._NodeAddress, message._Uid);
+        server.Send(copied ? "Receive command processed." : "EIO", client);
         break;
       }
       case MessageType::DeleteFile: {
         if (!allowed("delete"))
           break;
-        std::cout << "[NODE " << nodeName << "] Received DeleteFile for "
-                  << message._Filename << std::endl;
-        bool success = fileSystem.deleteFile(message._Filename);
-        if (success) {
-          std::cout << "[NODE " << nodeName << "] File " << message._Filename
-                    << " deleted successfully." << std::endl;
-          // STUB: server.Send(("File " + message._Filename + "
-          // deleted.").c_str(), client);
-          std::cout << "[NODE " << nodeName
-                    << "_STUB] Sent delete confirmation to metaserver/client."
-                    << std::endl;
+        if (fileSystem.deleteFile(message._Filename)) {
           recordSnapshotDelta();
+          server.Send("File " + message._Filename + " deleted.", client);
         } else {
-          std::cout << "[NODE " << nodeName << "] Error: Unable to delete file "
-                    << message._Filename << " (not found or other error)."
-                    << std::endl;
-          // STUB: server.Send(("Error deleting " + message._Filename).c_str(),
-          // client);
-          std::cout << "[NODE " << nodeName
-                    << "_STUB] Sent delete error to metaserver/client."
-                    << std::endl;
+          server.Send("Error deleting " + message._Filename, client);
         }
         break;
       }

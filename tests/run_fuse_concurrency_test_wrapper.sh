@@ -53,32 +53,41 @@ else
     echo "INFO: Using existing SIMPLIDFS_CLUSTER_KEY for wrapper execution."
 fi
 
-# Clean up any previous instances or remnants
-echo "INFO: Initial cleanup..."
-# Use pkill to be more robust in finding processes by name
-pkill -f metaserver > /dev/null 2>&1 || true
-pkill -f simpli_fuse_adapter > /dev/null 2>&1 || true
-pkill -f "${NODE_EXEC}" > /dev/null 2>&1 || true # Cleanup any lingering nodes by executable name
+# Stage the repository test policy in the disposable node working directory.
+# Node resolves rbac_policy.yaml relative to its working directory.
+POLICY_SOURCE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/rbac_policy.yaml"
+NODE_WORK_DIR="${BASE_TMP_DIR}/nodes"
+mkdir -p "${NODE_WORK_DIR}"
+cp -- "${POLICY_SOURCE}" "${NODE_WORK_DIR}/rbac_policy.yaml"
+NODE_EXEC=$(realpath -- "${NODE_EXEC}")
+
+# The mount and data directories belong to this fresh mktemp invocation.
+# Never kill processes by executable name: other test runs may share binaries.
+# cleanup_and_exit stops only the child PIDs recorded by this invocation.
+echo "INFO: Preparing disposable mount point..."
 
 # Try fusermount3 first, then fusermount, then umount
-fusermount3 -u ${MOUNT_POINT} > /dev/null 2>&1 || \
-   fusermount -u ${MOUNT_POINT} > /dev/null 2>&1 || \
-   umount ${MOUNT_POINT} > /dev/null 2>&1 || true
-rm -rf ${MOUNT_POINT}
-mkdir -p ${MOUNT_POINT}
+fusermount3 -u "${MOUNT_POINT}" > /dev/null 2>&1 || \
+   fusermount -u "${MOUNT_POINT}" > /dev/null 2>&1 || \
+   umount "${MOUNT_POINT}" > /dev/null 2>&1 || true
+rm -rf "${MOUNT_POINT}"
+mkdir -p "${MOUNT_POINT}"
 
 # Clear logs and PID files
-rm -f ${METASERVER_LOG} ${FUSE_ADAPTER_STDOUT_LOG} /tmp/fuse_adapter_main.log
+rm -f "${METASERVER_LOG}" "${FUSE_ADAPTER_STDOUT_LOG}"
 rm -f ${BASE_TMP_DIR}/metaserver_wrapper.pid ${BASE_TMP_DIR}/fuse_adapter_wrapper.pid
 for i in $(seq 1 $NUM_NODES)
 do
     NODE_NAME="NodeWrapper$i"
     rm -f "${BASE_TMP_DIR}/${NODE_NAME}.log" "${BASE_TMP_DIR}/${NODE_NAME}.pid"
 done
-# Remove stale metadata files to avoid persistence between runs
-rm -f file_metadata.dat node_registry.dat
+# Metadata is isolated by SIMPLIDFS_VAR_DIR in this fresh temporary directory.
+# Never remove metadata from the caller's working directory.
 
 cleanup_and_exit() {
+    # Cleanup failures must not hide the test status or suppress failure logs.
+    trap - EXIT
+    set +e
     echo "INFO: Cleanup and exit called with status $1"
     EXIT_STATUS=$1
     PIDS_TO_WAIT_ON=()
@@ -92,7 +101,7 @@ cleanup_and_exit() {
         elif [ -n "${FUSE_ADAPTER_PID_FROM_FILE}" ]; then
              echo "INFO: FUSE adapter PID ${FUSE_ADAPTER_PID_FROM_FILE} from PID file not found running prior to kill."
         fi
-    elif [ -n "${FUSE_ADAPTER_PID}" ] && ps -p ${FUSE_ADAPTER_PID} > /dev/null; then # Fallback to global var if PID file missing
+    elif [ -n "${FUSE_ADAPTER_PID}" ] && ps -p "${FUSE_ADAPTER_PID}" > /dev/null; then # Fallback to global var if PID file missing
         FUSE_ADAPTER_PID_TO_KILL=${FUSE_ADAPTER_PID}
         echo "WARN: FUSE adapter PID file missing, using global PID ${FUSE_ADAPTER_PID} for cleanup."
     fi
@@ -149,7 +158,7 @@ cleanup_and_exit() {
         elif [ -n "${METASERVER_PID_FROM_FILE}" ]; then
             echo "INFO: Metaserver PID ${METASERVER_PID_FROM_FILE} from PID file not found running prior to kill."
         fi
-    elif [ -n "${METASERVER_PID}" ] && ps -p ${METASERVER_PID} > /dev/null; then # Fallback to global var
+    elif [ -n "${METASERVER_PID}" ] && ps -p "${METASERVER_PID}" > /dev/null; then # Fallback to global var
         METASERVER_PID_TO_KILL=${METASERVER_PID}
         echo "WARN: Metaserver PID file missing, using global PID ${METASERVER_PID} for cleanup."
     fi
@@ -192,14 +201,12 @@ cleanup_and_exit() {
         echo "--- Metaserver Log (${METASERVER_LOG}) on failure ---"
         cat ${METASERVER_LOG} || echo "Metaserver log not found."
         echo "-------------------------------------------"
-        echo "--- FUSE Adapter Stdout/Stderr Log (${FUSE_ADAPTER_STDOUT_LOG}) on failure ---"
-        cat ${FUSE_ADAPTER_STDOUT_LOG} || echo "FUSE adapter stdout log not found."
-        echo "--------------------------------------------------------------------"
-        if [ -f /tmp/fuse_adapter_main.log ]; then
-           echo "--- FUSE Adapter Main Log (/tmp/fuse_adapter_main.log) on failure ---"
-           cat /tmp/fuse_adapter_main.log || echo "FUSE adapter main log not found."
-           echo "-----------------------------------------------------------"
+        if [[ -f "$FUSE_ADAPTER_STDOUT_LOG" ]]; then
+            echo "--- FUSE Adapter Stdout/Stderr Log (${FUSE_ADAPTER_STDOUT_LOG}) on failure ---"
+            cat "$FUSE_ADAPTER_STDOUT_LOG"
+            echo "--------------------------------------------------------------------"
         fi
+        # The adapter main log is shared; only report invocation-owned output.
     for log_file in "${NODE_WRAPPER_LOGS[@]}"; do
         echo "--- Node Log (${log_file}) on failure ---"
         cat "${log_file}" || echo "Node log ${log_file} not found."
@@ -215,6 +222,10 @@ cleanup_and_exit() {
 }
 
 # Start Metaserver
+METASERVER_PID=""
+FUSE_ADAPTER_PID=""
+# Also clean up if errexit fires between launching children and a readiness check.
+trap 'cleanup_and_exit "$?"' EXIT
 echo "INFO: Attempting to start Metaserver on port ${METASERVER_PORT}..."
 ${METASERVER_EXEC} ${METASERVER_PORT} > ${METASERVER_LOG} 2>&1 &
 METASERVER_PID=$!
@@ -233,17 +244,10 @@ for i in $(seq 1 ${MS_MAX_ATTEMPTS}); do
         cleanup_and_exit 1
     fi
 
-    # Attempt to connect using netcat as primary check
-    if command -v nc >/dev/null && nc -z 127.0.0.1 ${METASERVER_PORT} >/dev/null 2>&1; then
-        echo "INFO: Metaserver detected as ready via netcat on port ${METASERVER_PORT} (attempt $i/${MS_MAX_ATTEMPTS})."
-        MS_READY=1
-        break
-    fi
-
-    # Fallback: Check for a specific log message if nc failed or not available
-    # Adjust "Metaserver listening on port" to the actual success message in your metaserver's log
-    if grep -q "Metaserver listening on port" "${METASERVER_LOG}"; then
-        echo "INFO: Metaserver detected as ready via log message in ${METASERVER_LOG} (attempt $i/${MS_MAX_ATTEMPTS})."
+    # A successful port probe can belong to a previous test. This log is
+    # private to our child, which emits the marker only after listen succeeds.
+    if grep -Fq 'DIAGNOSTIC: Entering while(true) accept loop.' "$METASERVER_LOG"; then
+        echo "INFO: Metaserver PID $METASERVER_PID entered its accept loop."
         MS_READY=1
         break
     fi
@@ -258,7 +262,7 @@ if [ "$MS_READY" -eq 0 ]; then
     if ! ps -p ${METASERVER_PID} > /dev/null; then
         echo "ERROR: Metaserver process ${METASERVER_PID} is not running at timeout."
     else
-        echo "INFO: Metaserver process ${METASERVER_PID} is running but did not signal readiness (port unresponsive and log message not found)."
+        echo "INFO: Metaserver process ${METASERVER_PID} is running but did not enter the accept loop."
     fi
     cleanup_and_exit 1
 fi
@@ -279,53 +283,54 @@ do
     echo "INFO: Starting $NODE_NAME on port $NODE_PORT, logging to $NODE_LOG_FILE, metaserver 127.0.0.1:${METASERVER_PORT}"
     # Assuming node takes <NodeName> <NodePort> <MetaIP> <MetaPort>
     # If node only takes <NodeName> <NodePort>, then the metaserver part needs to be configured differently (e.g. config file)
-    ${NODE_EXEC} ${NODE_NAME} ${NODE_PORT} 127.0.0.1 ${METASERVER_PORT} > "${NODE_LOG_FILE}" 2>&1 &
+    (cd -- "${NODE_WORK_DIR}" && exec "${NODE_EXEC}" "${NODE_NAME}" "${NODE_PORT}" 127.0.0.1 "${METASERVER_PORT}") > "${NODE_LOG_FILE}" 2>&1 &
     # If node only takes <NodeName> <NodePort>:
     # ${NODE_EXEC} ${NODE_NAME} ${NODE_PORT} > "${NODE_LOG_FILE}" 2>&1 &
 
     CURRENT_NODE_PID=$!
-    echo $CURRENT_NODE_PID > "${NODE_PID_FILE_PATH}"
-    NODE_WRAPPER_PIDS+=($CURRENT_NODE_PID)
+    NODE_WRAPPER_PIDS+=("$CURRENT_NODE_PID")
+    echo "$CURRENT_NODE_PID" > "$NODE_PID_FILE_PATH"
     sleep 0.5 # Small delay between node starts
 done
 
-# Check Storage Nodes
-ALL_NODES_RUNNING=true
-for i in $(seq 1 $NUM_NODES)
-do
-    NODE_PID=${NODE_WRAPPER_PIDS[$((i-1))]}
-    NODE_NAME="NodeWrapper$i"
-    if ! ps -p $NODE_PID > /dev/null; then
-        echo "ERROR: $NODE_NAME process $NODE_PID failed to start or died."
-        ALL_NODES_RUNNING=false
-    else
-        echo "INFO: $NODE_NAME (PID: $NODE_PID) is running."
-    fi
-done
-
-if [ "$ALL_NODES_RUNNING" = false ]; then
-    echo "ERROR: One or more storage nodes failed to start."
-    cleanup_and_exit 1
-fi
-echo "INFO: All storage nodes started successfully."
-sleep 2 # Give nodes time to register with metaserver
-
-# Verify that all nodes registered with the metaserver before starting the FUSE adapter.
-NODE_REG_OK=false
-REG_CHECK_ATTEMPTS=20
+# Confirm the three distinct registrations in one metaserver checkpoint.
+# The console can interleave messages, and even a rejected registration
+# produces a "Sent registration confirmation" log line.
+registry="$VAR_DIR/node_registry.dat"
+REG_CHECK_ATTEMPTS=24
 REG_CHECK_INTERVAL=0.5
-for i in $(seq 1 ${REG_CHECK_ATTEMPTS}); do
-    REG_COUNT=$(grep -c "Sent registration confirmation to node" "${METASERVER_LOG}" || true)
-    if [ "$REG_COUNT" -ge "$NUM_NODES" ]; then
-        echo "INFO: Detected ${REG_COUNT}/${NUM_NODES} node registrations in metaserver log."
-        NODE_REG_OK=true
+for ((attempt = 1; attempt <= REG_CHECK_ATTEMPTS; ++attempt)); do
+    if ! kill -0 "$METASERVER_PID" 2>/dev/null; then
+        echo "ERROR: Metaserver exited during node registration."
+        cleanup_and_exit 1
+    fi
+
+    registered=()
+    if [[ -f "$registry" ]]; then
+        # node ID | address:port | registration time | last heartbeat | alive
+        while IFS='|' read -r id address created heartbeat alive; do
+            [[ "$alive" == 1 && "$created" =~ ^[0-9]+$ && "$heartbeat" =~ ^[0-9]+$ ]] || continue
+            for ((i = 1; i <= NUM_NODES; ++i)); do
+                if [[ "$id" == "NodeWrapper$i" && "$address" == ?*":$((NODE_START_PORT + i))" ]]; then
+                    registered[i]=1
+                fi
+            done
+        done < "$registry"
+    fi
+    for i in "${!NODE_WRAPPER_PIDS[@]}"; do
+        if ! kill -0 "${NODE_WRAPPER_PIDS[i]}" 2>/dev/null; then
+            echo "ERROR: NodeWrapper$((i + 1)) exited during registration."
+            cleanup_and_exit 1
+        fi
+    done
+    echo "INFO: Confirmed ${#registered[@]}/$NUM_NODES live node registrations."
+    if (( ${#registered[@]} == NUM_NODES )); then
         break
     fi
-    echo "INFO: Waiting for node registrations (${REG_COUNT}/${NUM_NODES})..."
-    sleep ${REG_CHECK_INTERVAL}
+    sleep "$REG_CHECK_INTERVAL"
 done
 
-if [ "$NODE_REG_OK" = false ]; then
+if (( ${#registered[@]} != NUM_NODES )); then
     echo "ERROR: Not all storage nodes registered with the metaserver."
     cleanup_and_exit 1
 fi
@@ -384,8 +389,11 @@ echo "INFO: FUSE adapter started and mounted successfully. PID: ${FUSE_ADAPTER_P
 
 # Run the actual test
 echo "INFO: Running ${TEST_EXEC}..."
-${TEST_EXEC}
-TEST_EXIT_CODE=$?
+if "${TEST_EXEC}"; then
+    TEST_EXIT_CODE=0
+else
+    TEST_EXIT_CODE=$?
+fi
 echo "INFO: Test executable finished with exit code: ${TEST_EXIT_CODE}"
 
 # Normal cleanup and exit

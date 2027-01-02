@@ -87,7 +87,8 @@ private:
   std::unordered_map<std::string, uint32_t> fileModes;
   std::unordered_map<std::string, uint64_t> fileSizes;
   std::unordered_map<std::string, std::string> fileHashes;
-  std::atomic<bool> metadata_is_dirty_{false};
+  enum class SaveState { Clean, Dirty, Saving };
+  std::atomic<SaveState> saveState_{SaveState::Clean};
   std::string merkleRoot_;
   int lastAppliedIndex_{0};
 
@@ -111,6 +112,12 @@ private:
     }
     return it->second;
   }
+
+  void repairReplica(const std::string &filename, const std::string &failed);
+
+  // Caller holds the per-file lock. Returns physical bytes before zero padding.
+  int readVerifiedFile(const std::string &filename, std::string &data,
+                       uint64_t &logicalSize);
 
   /** @brief Mutex protecting the active client set. */
   mutable std::mutex clientMutex;
@@ -196,151 +203,9 @@ public:
     }
   }
 
-  // Check for nodes that have not sent a heartbeat recently
-  /**
-   * @brief Periodically checks all registered nodes for liveness based on
-   * heartbeat timestamps. If a node exceeds `NODE_TIMEOUT_SECONDS` without a
-   * heartbeat, it's marked as not alive (`isAlive = false`). If a node is
-   * marked as offline, this method triggers the replica redistribution logic
-   * for any files that had replicas on the failed node.
-   * @note This method should be called periodically by the metaserver's main
-   * loop or a dedicated timer thread. It also handles logging for node timeouts
-   * and replica redistribution actions. Network communication to instruct nodes
-   * for replication is handled via the networking library.
-   */
-  void checkForDeadNodes() {
-    std::lock_guard<std::mutex> lock(metadataMutex);
-    time_t currentTime = time(nullptr);
-    for (auto &entry : registeredNodes) {
-      NodeState cacheState = healthCache_.state(entry.first);
-      bool cacheDead = cacheState == NodeState::DEAD;
-      if (entry.second.isAlive &&
-          ((currentTime - entry.second.lastHeartbeat > NODE_TIMEOUT_SECONDS) ||
-           cacheDead)) {
-        entry.second.isAlive = false;
-        std::string deadNodeID = entry.first;
-        std::cout << "Node " << deadNodeID << " timed out. Marked as offline."
-                  << std::endl;
-
-        std::cout << "Starting replica redistribution for files on "
-                  << deadNodeID << std::endl;
-        std::vector<std::pair<std::string, std::string>> tasks;
-
-        // Collect tasks: Iterate through fileMetadata to find files hosted on
-        // the dead node
-        for (const auto &fileEntry : fileMetadata) {
-          const std::string &filename = fileEntry.first;
-          const std::vector<std::string> &currentReplicas = fileEntry.second;
-          if (std::find(currentReplicas.begin(), currentReplicas.end(),
-                        deadNodeID) != currentReplicas.end()) {
-            tasks.push_back({filename, deadNodeID});
-          }
-        }
-
-        // Process tasks: For each file that needs a new replica
-        for (const auto &task : tasks) {
-          const std::string &filename = task.first;
-          const std::string &failedNodeID =
-              task.second; // Renamed for clarity within this loop
-          std::vector<std::string> &currentReplicas = fileMetadata[filename];
-
-          std::cout << "File " << filename << " needs new replica due to "
-                    << failedNodeID << " failure." << std::endl;
-
-          std::string newNodeID = "";
-          // Find a new node for replica
-          for (const auto &nodeEntry : registeredNodes) {
-            const std::string &potentialNodeID = nodeEntry.first;
-            if (nodeEntry.second.isAlive && potentialNodeID != failedNodeID &&
-                std::find(currentReplicas.begin(), currentReplicas.end(),
-                          potentialNodeID) == currentReplicas.end()) {
-              newNodeID = potentialNodeID;
-              break;
-            }
-          }
-
-          if (newNodeID.empty()) {
-            std::cout << "Warning: Could not find a new live node for "
-                      << filename << "." << std::endl;
-            continue; // Skip to next task
-          }
-
-          std::string sourceNodeID = "";
-          // Find a live source node from the remaining replicas
-          for (const std::string &replicaNodeID : currentReplicas) {
-            if (replicaNodeID != failedNodeID &&
-                registeredNodes[replicaNodeID].isAlive) {
-              sourceNodeID = replicaNodeID;
-              break;
-            }
-          }
-
-          if (sourceNodeID.empty()) {
-            std::cout << "Error: No live source replica found for " << filename
-                      << "." << std::endl;
-            continue; // Skip to next task
-          }
-
-          // Update metadata
-          currentReplicas.erase(std::remove(currentReplicas.begin(),
-                                            currentReplicas.end(),
-                                            failedNodeID),
-                                currentReplicas.end());
-          currentReplicas.push_back(newNodeID);
-          std::cout << "Replaced " << failedNodeID << " with " << newNodeID
-                    << " for file " << filename << "." << std::endl;
-
-          Message replicateMsg;
-          replicateMsg._Type = MessageType::ReplicateFileCommand;
-          replicateMsg._Filename = filename;
-          replicateMsg._NodeAddress =
-              registeredNodes[newNodeID].nodeAddress; // Target for replica
-          replicateMsg._Content = sourceNodeID;
-
-          std::string srcAddr = registeredNodes[sourceNodeID].nodeAddress;
-          std::string srcIp = srcAddr.substr(0, srcAddr.find(':'));
-          int srcPort = std::stoi(srcAddr.substr(srcAddr.find(':') + 1));
-          try {
-            Networking::Client c(srcIp.c_str(), srcPort);
-            c.Send(Message::Serialize(replicateMsg).c_str());
-            (void)c.Receive();
-            c.Disconnect();
-            healthCache_.recordSuccess(sourceNodeID);
-          } catch (const std::exception &e) {
-            healthCache_.recordFailure(sourceNodeID);
-            std::cerr << "[MetadataManager] Replicate send failed to "
-                      << sourceNodeID << ": " << e.what() << std::endl;
-          }
-
-          Message receiveMsg;
-          receiveMsg._Type = MessageType::ReceiveFileCommand;
-          receiveMsg._Filename = filename;
-          receiveMsg._NodeAddress = srcAddr; // Source of replica
-          receiveMsg._Content = newNodeID;
-
-          std::string newIp = registeredNodes[newNodeID].nodeAddress.substr(
-              0, registeredNodes[newNodeID].nodeAddress.find(':'));
-          int newPort = std::stoi(registeredNodes[newNodeID].nodeAddress.substr(
-              registeredNodes[newNodeID].nodeAddress.find(':') + 1));
-          try {
-            Networking::Client c(newIp.c_str(), newPort);
-            c.Send(Message::Serialize(receiveMsg).c_str());
-            (void)c.Receive();
-            c.Disconnect();
-            healthCache_.recordSuccess(newNodeID);
-          } catch (const std::exception &e) {
-            healthCache_.recordFailure(newNodeID);
-            std::cerr << "[MetadataManager] Receive send failed to "
-                      << newNodeID << ": " << e.what() << std::endl;
-          }
-        }
-        // After processing all redistributions for a dead node.
-        // Call saveMetadata here if defined, path constants should be
-        // accessible. saveMetadata(FILE_METADATA_PATH, NODE_REGISTRY_PATH); //
-        // Path constants need to be accessible
-      }
-    }
-  }
+  /// Thread-safe. Mark offline nodes and retry unresolved replicas. Network
+  /// operations serialize with writes to the same file, outside metadataMutex.
+  void checkForDeadNodes();
 
   // Add a new file and associate nodes to store the chunks
   /**
@@ -376,6 +241,7 @@ public:
   int checkAccess(const std::string &filename, uint32_t access_mask);
   int openFile(const std::string &filename,
                uint32_t flags); // flags from FUSE open
+  int openFile(const std::string &filename, uint32_t flags, uint32_t uid);
 
   // Retrieve the current content hash (CID) for a file
   std::string getFileHash(const std::string &filename) {
@@ -387,7 +253,11 @@ public:
     return "";
   }
 
-  // Modified addFile signature and functionality
+  // Returns EINVAL before replica selection if the checkpoint format cannot
+  // represent the name. Serialize by path, releasing metadataMutex for I/O.
+  // Publish only after three distinct endpoints confirm new files. Return
+  // ERR_NO_REPLICA for no confirmations or ERR_INSUFFICIENT_REPLICA after
+  // best-effort rollback. These acknowledgements do not guarantee persistence.
   int addFile(const std::string &filename,
               const std::vector<std::string> &preferredNodes,
               unsigned int mode);
@@ -395,8 +265,9 @@ public:
   /**
    * @brief Reads data from a file stored on the cluster.
    *
-   * The method currently returns placeholder data of the requested size but
-   * maintains correct metadata semantics (e.g., EOF handling).
+   * Serialized with writes to this pathname. Verify the whole file against
+   * its size and CID before slicing, including at EOF. Hashless snapshots
+   * allow only a size-matched primary. Returns EIO if all attempts fail.
    *
    * @param filename     Name of the file to read from.
    * @param offset       Starting byte offset.
@@ -409,11 +280,14 @@ public:
                    uint64_t size_to_read, std::string &out_data,
                    uint64_t &out_size_read);
   /**
-   * @brief Writes data to a file and propagates the update to all replicas.
+   * @brief Writes to the primary and attempts secondary replication.
    *
-   * The primary node receives the data first and then replicates it to
-   * secondary nodes. Metadata such as file size and content hash are updated
-   * accordingly.
+   * Writes to the same pathname are serialized in this manager. A nonempty
+   * write updates size and whole-file CID only after primary confirmation.
+   * Partial writes preserving existing bytes require a readable, matching
+   * primary. Files beyond the 32-bit replica frame limit return EFBIG.
+   * Secondary replication remains best effort. An empty write to an existing
+   * file is a no-op. A lost reply can leave the result on disk ambiguous.
    *
    * @param filename        Name of the file to modify.
    * @param offset          Byte offset within the file where the write begins.
@@ -428,14 +302,21 @@ public:
   /**
    * @brief Truncate or extend a file to the specified size.
    *
-   * Updates internal metadata to reflect the new file size.
+   * Extending a nonempty file requires a verified read of the old prefix.
+   * The metaserver hashes logical zero padding without writing it to nodes.
+   * Shrink replaces the primary with the verified prefix before publishing
+   * size and CID. Other replicas are best effort. This is not a sync barrier.
+   * Reads, writes and truncates on this filename share the same mutex.
    *
    * @param filename Name of the file to modify.
    * @param size     Desired size in bytes.
    * @return 0 on success or an error code on failure.
    */
   int truncateFile(const std::string &filename, uint64_t size);
+  int truncateFile(const std::string &filename, uint64_t size, uint32_t uid);
 
+  // Rejects unrepresentable destinations with EINVAL before touching the
+  // source. Metadata changes are serialized under the metadata lock.
   int renameFileEntry(const std::string &old_filename,
                       const std::string &new_filename);
 
@@ -488,11 +369,11 @@ public:
   // getFileNodes is defined below, so its separate declaration was removed.
 
   // --- Methods for asynchronous saving dirty flag ---
-  void markDirty() { metadata_is_dirty_ = true; }
+  void markDirty() { saveState_ = SaveState::Dirty; }
 
-  bool isDirty() const { return metadata_is_dirty_.load(); }
+  bool isDirty() const { return saveState_.load() != SaveState::Clean; }
 
-  void clearDirty() { metadata_is_dirty_ = false; }
+  void clearDirty() { saveState_ = SaveState::Clean; }
 
   /**
    * @brief Get the cached health state of a node.
@@ -573,211 +454,23 @@ public:
    * The `fileMetadata` file now includes file hash, mode and size in addition
    * to the list of nodes. Each line has the format:
    * `filename|hash|mode|size|node1,node2,...`
+   * Thread-safe. Stage both files under the metadata lock, then replace
+   * each atomically, registry first. A failure can leave a newer registry.
+   * @throws std::runtime_error on checkpoint I/O failure. Failed saves
+   * and concurrent dirty marks remain pending for the next interval.
    */
   void saveMetadata(const std::string &fileMetadataPath,
-                    const std::string &nodeRegistryPath) {
-    std::lock_guard<std::mutex> lock(metadataMutex);
-
-    // Save file metadata along with mode and size
-    std::ofstream fm_ofs(fileMetadataPath);
-    if (fm_ofs.is_open()) {
-      for (const auto &entry : fileMetadata) {
-        const std::string &filename = entry.first;
-        uint32_t mode = fileModes.count(filename) ? fileModes.at(filename) : 0;
-        uint64_t size = fileSizes.count(filename) ? fileSizes.at(filename) : 0;
-        std::string hash =
-            fileHashes.count(filename) ? fileHashes.at(filename) : "";
-
-        fm_ofs << filename << METADATA_SEPARATOR << hash << METADATA_SEPARATOR
-               << mode << METADATA_SEPARATOR << size << METADATA_SEPARATOR;
-
-        for (size_t i = 0; i < entry.second.size(); ++i) {
-          fm_ofs << entry.second[i]
-                 << (i == entry.second.size() - 1
-                         ? ""
-                         : std::string(1, NODE_LIST_SEPARATOR));
-        }
-        fm_ofs << std::endl;
-      }
-      fm_ofs.close();
-    } else {
-      std::cerr << "Error: Could not open " << fileMetadataPath
-                << " for writing." << std::endl;
-    }
-
-    // Save registeredNodes
-    std::ofstream nr_ofs(nodeRegistryPath);
-    if (nr_ofs.is_open()) {
-      for (const auto &entry : registeredNodes) {
-        nr_ofs << entry.first << METADATA_SEPARATOR // nodeID
-               << entry.second.nodeAddress << METADATA_SEPARATOR
-               << entry.second.registrationTime << METADATA_SEPARATOR
-               << entry.second.lastHeartbeat << METADATA_SEPARATOR
-               << entry.second.isAlive << std::endl;
-      }
-      nr_ofs.close();
-    } else {
-      std::cerr << "Error: Could not open " << nodeRegistryPath
-                << " for writing." << std::endl;
-    }
-  }
+                    const std::string &nodeRegistryPath);
 
   /**
-   * @brief Loads the state of `fileMetadata`, `fileModes`, `fileSizes` and
-   *        `registeredNodes` from persistence files.
-   *
-   * @param fileMetadataPath Path to the file from which file metadata (mode,
-   *        size and node list) will be loaded.
-   * @param nodeRegistryPath Path to the file from which node registration
-   * information will be loaded.
-   * @note Clears current in-memory metadata before loading. Uses
-   * `METADATA_SEPARATOR` and `NODE_LIST_SEPARATOR` for parsing. Logs errors if
-   * files cannot be opened or if parsing fails.
+   * Restore both files under metadataMutex at startup, before serving clients.
+   * Two absent files leave state unchanged. Successful restore replaces all
+   * persisted maps together and retains any pending dirty notification.
+   * @throws std::runtime_error for an incomplete, unreadable or malformed
+   * checkpoint. Out-of-range registry timestamps still skip that node.
    */
   void loadMetadata(const std::string &fileMetadataPath,
-                    const std::string &nodeRegistryPath) {
-    std::lock_guard<std::mutex> lock(
-        metadataMutex); // metadataMutex should be mutable for lock_guard in
-                        // const method Or isNodeRegistered should not be const
-                        // if metadataMutex is not mutable. Making metadataMutex
-                        // mutable.
-
-    // Load fileMetadata with modes and sizes
-    std::ifstream fm_ifs(fileMetadataPath);
-    std::string line;
-    if (fm_ifs.is_open()) {
-      fileMetadata.clear();
-      fileModes.clear();
-      fileSizes.clear();
-      while (std::getline(fm_ifs, line)) {
-        std::vector<std::string> parts;
-        size_t start = 0;
-        size_t pos = line.find(METADATA_SEPARATOR);
-        while (pos != std::string::npos) {
-          parts.push_back(line.substr(start, pos - start));
-          start = pos + 1;
-          pos = line.find(METADATA_SEPARATOR, start);
-        }
-        parts.push_back(line.substr(start));
-
-        if (parts.size() == 5) {
-          const std::string &filename = parts[0];
-          std::string hash = parts[1];
-          uint32_t mode = 0;
-          uint64_t size = 0;
-          try {
-            mode = static_cast<uint32_t>(std::stoul(parts[2]));
-          } catch (...) {
-          }
-          try {
-            size = std::stoull(parts[3]);
-          } catch (...) {
-          }
-          std::string nodesStr = parts[4];
-
-          std::vector<std::string> nodes;
-          std::stringstream nodes_ss(nodesStr);
-          std::string node;
-          while (std::getline(nodes_ss, node, NODE_LIST_SEPARATOR)) {
-            if (!node.empty())
-              nodes.push_back(node);
-          }
-
-          if (!filename.empty()) {
-            fileMetadata[filename] = nodes;
-            fileModes[filename] = mode;
-            fileSizes[filename] = size;
-            fileHashes[filename] = hash;
-          }
-        } else if (parts.size() == 4) { // backward compatibility without hash
-          const std::string &filename = parts[0];
-          uint32_t mode = 0;
-          uint64_t size = 0;
-          try {
-            mode = static_cast<uint32_t>(std::stoul(parts[1]));
-          } catch (...) {
-          }
-          try {
-            size = std::stoull(parts[2]);
-          } catch (...) {
-          }
-          std::string nodesStr = parts[3];
-
-          std::vector<std::string> nodes;
-          std::stringstream nodes_ss(nodesStr);
-          std::string node;
-          while (std::getline(nodes_ss, node, NODE_LIST_SEPARATOR)) {
-            if (!node.empty())
-              nodes.push_back(node);
-          }
-
-          if (!filename.empty()) {
-            fileMetadata[filename] = nodes;
-            fileModes[filename] = mode;
-            fileSizes[filename] = size;
-            fileHashes[filename] = "";
-          }
-        } else if (parts.size() == 2) { // very old format
-          const std::string &filename = parts[0];
-          std::string nodesStr = parts[1];
-          std::vector<std::string> nodes;
-          std::stringstream nodes_ss(nodesStr);
-          std::string node;
-          while (std::getline(nodes_ss, node, NODE_LIST_SEPARATOR)) {
-            if (!node.empty())
-              nodes.push_back(node);
-          }
-          if (!filename.empty()) {
-            fileMetadata[filename] = nodes;
-            fileModes[filename] = 0;
-            fileSizes[filename] = 0;
-            fileHashes[filename] = "";
-          }
-        }
-      }
-      fm_ifs.close();
-    } else {
-      std::cerr << "Info: Could not open " << fileMetadataPath
-                << " for reading. Starting fresh or assuming no prior state."
-                << std::endl;
-    }
-
-    // Load registeredNodes
-    std::ifstream nr_ifs(nodeRegistryPath);
-    if (nr_ifs.is_open()) {
-      registeredNodes.clear();
-      while (std::getline(nr_ifs, line)) {
-        std::stringstream ss(line);
-        std::string nodeID, nodeAddressStr, regTimeStr, lastHbStr, isAliveStr;
-
-        std::getline(ss, nodeID, METADATA_SEPARATOR);
-        std::getline(ss, nodeAddressStr, METADATA_SEPARATOR);
-        std::getline(ss, regTimeStr, METADATA_SEPARATOR);
-        std::getline(ss, lastHbStr, METADATA_SEPARATOR);
-        std::getline(ss, isAliveStr);
-
-        if (!nodeID.empty()) {
-          NodeInfo info;
-          info.nodeAddress = nodeAddressStr;
-          try {
-            info.registrationTime = std::stol(regTimeStr); // string to long
-            info.lastHeartbeat = std::stol(lastHbStr);     // string to long
-            info.isAlive = (isAliveStr == "1");
-          } catch (const std::invalid_argument &ia) {
-            std::cerr << "Error parsing numeric value for node " << nodeID
-                      << ": " << ia.what() << std::endl;
-            continue; // Skip this record
-          }
-          registeredNodes[nodeID] = info;
-        }
-      }
-      nr_ifs.close();
-    } else {
-      std::cerr << "Info: Could not open " << nodeRegistryPath
-                << " for reading. Starting fresh or assuming no prior state."
-                << std::endl;
-    }
-  }
+                    const std::string &nodeRegistryPath);
 
   /**
    * @brief Registers a client thread for diagnostic tracking.

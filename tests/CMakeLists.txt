@@ -63,6 +63,11 @@ target_include_directories(SimpliDFSTests
 
 target_compile_definitions(SimpliDFSTests PRIVATE REST_SERVER_DISABLE_MAIN)
 
+# Node loads the policy from the test working directory, including for
+# out-of-tree builds where the source tree is not an ancestor.
+configure_file("${PROJECT_SOURCE_DIR}/rbac_policy.yaml"
+               "${CMAKE_CURRENT_BINARY_DIR}/rbac_policy.yaml" COPYONLY)
+
 #Register tests with CTest
 include(GoogleTest)
 gtest_discover_tests(SimpliDFSTests)
@@ -250,3 +255,6 @@ endif()
 if(BUILD_POSIX_TEST_SUITE)
     add_subdirectory(posix)
 endif()
+
+# Focused strict-parser and allocation-failure regressions.
+add_subdirectory(key_manager_regressions)

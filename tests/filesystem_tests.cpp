@@ -3,12 +3,20 @@
 #include "utilities/key_manager.hpp"
 #include "utilities/logger.h"
 #include <algorithm>
+#include <cerrno>
+#include <csignal>
 #include <cstddef> // For std::byte
 #include <cstdio>  // For std::remove
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
+#include <iterator>
 #include <stdexcept> // For std::runtime_error
 #include <string>    // For std::to_string in TearDown
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 // Helper to convert vector<unsigned char> to string (for comparing nonce
@@ -357,6 +365,7 @@ TEST_F(FileSystemTestFix, ReadOldFormatFile) {
   // 2. It will throw "Missing required metadata..."
   // 3. The catch block will return "".
   EXPECT_EQ(fs.readFile(filename), "");
+  EXPECT_EQ(fs.readFileWithStatus(filename).error, EIO);
   // This isn't testing reading old raw data, but rather how it handles missing
   // metadata for new data.
 }
@@ -373,3 +382,206 @@ TEST_F(FileSystemTestFix, SaveLoadState) {
   EXPECT_EQ(other.readFile(filename), "hello");
   std::remove("fs_state.yaml");
 }
+
+namespace {
+class NodeCheckpointTest : public FileSystemTestFix {
+protected:
+  std::filesystem::path directory;
+  std::string path;
+
+  void SetUp() override {
+    FileSystemTestFix::SetUp();
+    char name[] = "checkpoint-XXXXXX";
+    ASSERT_NE(::mkdtemp(name), nullptr);
+    directory = name;
+    path = (directory / "state.yaml").string();
+    ASSERT_TRUE(fs.createFile("data"));
+    ASSERT_TRUE(fs.writeFile("data", "seed"));
+    ASSERT_TRUE(fs.saveState(path));
+  }
+
+  void TearDown() override {
+    if (!directory.empty())
+      std::filesystem::remove_all(directory);
+    FileSystemTestFix::TearDown();
+  }
+
+  void expectOnlyCheckpoint() const {
+    std::filesystem::directory_iterator entries(directory);
+    EXPECT_EQ(std::distance(entries, std::filesystem::directory_iterator{}), 1);
+    EXPECT_TRUE(std::filesystem::is_regular_file(path));
+  }
+};
+
+TEST_F(NodeCheckpointTest, ReplacesWholeFileAndRestoresBinaryAttributes) {
+  std::ifstream reader(path);
+  ASSERT_TRUE(reader);
+  std::ifstream seed(path);
+  const std::string original(std::istreambuf_iterator<char>(seed), {});
+  const std::string bytes("new\0\xff", 5);
+  ASSERT_TRUE(fs.writeFile("data", bytes));
+  fs.setXattr("data", "user.test", bytes);
+  ASSERT_TRUE(fs.saveState(path));
+  expectOnlyCheckpoint();
+
+  // An already open reader must still see the intact previous generation.
+  std::ifstream reopened(path);
+  const std::string previous(std::istreambuf_iterator<char>(reader), {});
+  const std::string current(std::istreambuf_iterator<char>(reopened), {});
+  EXPECT_EQ(previous, original);
+  EXPECT_NE(previous, current);
+  FileSystem restored;
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_EQ(restored.readFile("data"), bytes);
+  EXPECT_EQ(restored.getXattr("data", "user.test"), bytes);
+  EXPECT_EQ(restored.getXattr("data", "user.cid"),
+            fs.getXattr("data", "user.cid"));
+}
+
+TEST_F(NodeCheckpointTest, RequiresReadableReplicaWithExactSizeAndCid) {
+  const auto seed = fs.getXattr("data", "user.cid");
+  ASSERT_TRUE(fs.writeFile("data", "live"));
+  const auto cid = fs.getXattr("data", "user.cid");
+  ASSERT_FALSE(cid.empty());
+  EXPECT_FALSE(fs.checkpointReplica(path, "missing", 4, cid));
+  EXPECT_FALSE(fs.checkpointReplica(path, "data", 4, ""));
+  EXPECT_FALSE(fs.checkpointReplica(path, "data", 4, seed));
+  EXPECT_FALSE(fs.checkpointReplica(path, "data", 3, cid));
+  EXPECT_FALSE(fs.checkpointReplica(path, "data", 5, cid));
+
+  // Matching attributes alone cannot prove that the data is readable.
+  fs.setXattr("data", "user.cid", seed);
+  EXPECT_FALSE(fs.checkpointReplica(path, "data", 4, seed));
+  FileSystem restored;
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_EQ(restored.readFile("data"), "seed");
+  fs.setXattr("data", "user.cid", cid);
+  ASSERT_TRUE(fs.checkpointReplica(path, "data", 4, cid));
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_EQ(restored.readFile("data"), "live");
+  expectOnlyCheckpoint();
+}
+
+TEST_F(NodeCheckpointTest, RefusesCheckpointThatRestoreWouldReject) {
+  const auto cid = fs.getXattr("data", "user.cid");
+  ASSERT_TRUE(fs.createFile("other"));
+  fs.setXattr("other", "user.cid", "");
+  EXPECT_FALSE(fs.checkpointReplica(path, "data", 4, cid));
+  ASSERT_TRUE(fs.writeFile("other", "valid"));
+  const auto nonce = fs.getXattr("other", "user.nonce");
+  fs.setXattr("other", "user.nonce", "");
+  EXPECT_FALSE(fs.checkpointReplica(path, "data", 4, cid));
+  FileSystem restored;
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_FALSE(restored.fileExists("other"));
+  fs.setXattr("other", "user.nonce", nonce);
+  ASSERT_TRUE(fs.checkpointReplica(path, "data", 4, cid));
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_EQ(restored.readFile("other"), "valid");
+}
+
+TEST_F(NodeCheckpointTest, ShortWritePreservesPreviousGeneration) {
+  ASSERT_TRUE(fs.writeFile("data", "replacement"));
+  // Restrict just the child. The first write can transfer eight bytes, then
+  // the kernel rejects further bytes with EFBIG.
+  EXPECT_EXIT(
+      {
+        const auto limit = (rlimit{8, 8});
+        if (std::signal(SIGXFSZ, SIG_IGN) == SIG_ERR ||
+            ::setrlimit(RLIMIT_FSIZE, &limit) != 0)
+          ::_exit(2);
+        ::_exit(fs.saveState(path) ? 1 : 0);
+      },
+      ::testing::ExitedWithCode(0), "");
+  expectOnlyCheckpoint();
+  FileSystem restored;
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_EQ(restored.readFile("data"), "seed");
+  ASSERT_TRUE(fs.saveState(path));
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_EQ(restored.readFile("data"), "replacement");
+}
+
+TEST_F(NodeCheckpointTest, RejectsInvalidTargetsWithoutFollowingLinks) {
+  ASSERT_TRUE(fs.writeFile("data", "replacement"));
+  const auto link = directory / "link";
+  std::filesystem::create_symlink("state.yaml", link);
+  EXPECT_FALSE(fs.saveState(link.string()));
+  EXPECT_TRUE(std::filesystem::is_symlink(link));
+  EXPECT_FALSE(fs.saveState(directory.string()));
+  EXPECT_FALSE(fs.saveState((directory / "missing/state").string()));
+  EXPECT_FALSE(fs.saveState(path + '\0' + "suffix"));
+  FileSystem restored;
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_EQ(restored.readFile("data"), "seed");
+}
+
+TEST_F(NodeCheckpointTest, DecodeErrorsLeaveLiveFilesAndAttributesIntact) {
+  fs.setXattr("data", "user.test", "still here");
+  for (const auto *bad : {
+           "files: {first: '', second: '!!!'}",
+           "files: {first: ''}\nxattrs: {first: {x: YQ==, y: '!!!'}}",
+           "files: [",
+       }) {
+    ASSERT_TRUE(std::ofstream(path) << bad);
+    EXPECT_THROW(fs.loadState(path), std::exception);
+    EXPECT_EQ(fs.readFile("data"), "seed");
+    EXPECT_EQ(fs.getXattr("data", "user.test"), "still here");
+    EXPECT_FALSE(fs.fileExists("first"));
+  }
+}
+
+TEST_F(NodeCheckpointTest, RejectsIncompleteOrAmbiguousMappings) {
+  for (const auto *bad : {
+           "unknown: {}",
+           "files: []",
+           "files: {}\nxattrs: []",
+           "files: {first: AQ==}\nxattrs: {first: {user.cid: YQ==}}",
+           "files: {first: ''}\nxattrs: {first: {user.cid: YQ==}}",
+           "files: {first: ''}\nxattrs: {null: {}}",
+           "files: {first: \"\\0bad\"}",
+           "files: {first: null}",
+           "files: {first: AQ==}",
+           "files: {first: '', first: ''}",
+           "files: {}\nfiles: {}",
+           "files: {}\n---\nfiles: {}",
+           "files: {}\nxattrs: {missing: {}}",
+           "files: {first: ''}\nxattrs: {first: {x: '', x: ''}}",
+           "files: {first: ''}\nxattrs: {first: {}, first: {}}",
+           "files: {first: ''}\nxattrs: {first: []}",
+           "files: {first: ''}\nxattrs: {first: {x: null}}",
+       }) {
+    SCOPED_TRACE(bad);
+    ASSERT_TRUE(std::ofstream(path) << bad);
+    EXPECT_FALSE(fs.loadState(path));
+    EXPECT_EQ(fs.readFile("data"), "seed");
+    EXPECT_FALSE(fs.fileExists("first"));
+  }
+}
+
+TEST_F(NodeCheckpointTest, InvalidInputsPreserveLiveStateAndAllowRetry) {
+  ASSERT_TRUE(fs.writeFile("data", "live"));
+  const auto link = directory / "link";
+  std::filesystem::create_symlink("state.yaml", link);
+  EXPECT_FALSE(fs.loadState(link.string()));
+  EXPECT_FALSE(fs.loadState(directory.string()));
+  EXPECT_FALSE(fs.loadState(path + '\0' + "suffix"));
+  EXPECT_FALSE(fs.loadState(path + ".missing"));
+  EXPECT_EQ(fs.readFile("data"), "live");
+  ASSERT_TRUE(fs.loadState(path));
+  EXPECT_EQ(fs.readFile("data"), "seed");
+}
+
+TEST_F(NodeCheckpointTest, RestoresLegacyEmptyNodeAndEmptyFile) {
+  ASSERT_TRUE(std::ofstream(path, std::ios::trunc));
+  ASSERT_TRUE(fs.loadState(path));
+  EXPECT_TRUE(fs.listFiles().empty());
+  EXPECT_TRUE(fs.getXattr("data", "user.cid").empty());
+  ASSERT_TRUE(fs.createFile("empty"));
+  ASSERT_TRUE(fs.saveState(path));
+  FileSystem restored;
+  ASSERT_TRUE(restored.loadState(path));
+  EXPECT_TRUE(restored.fileExists("empty"));
+  EXPECT_EQ(restored.readFileWithStatus("empty").error, 0);
+}
+} // namespace

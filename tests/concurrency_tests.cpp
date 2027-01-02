@@ -23,8 +23,13 @@ struct DummyServer {
                     server.DisconnectClient(conn);
                     break;
                 }
-                (void)server.Receive(conn);
-                server.Send("", conn);
+                const auto raw = server.Receive(conn);
+                const auto msg =
+                    Message::Deserialize(std::string(raw.begin(), raw.end()));
+                const auto suffix = msg._Type == MessageType::DeleteFile
+                                        ? " deleted."
+                                        : " created successfully.";
+                server.Send("File " + msg._Filename + suffix, conn);
                 server.DisconnectClient(conn);
             }
         });

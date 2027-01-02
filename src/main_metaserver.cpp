@@ -99,8 +99,6 @@ void persistence_thread_function() {
       try {
         metadataManager.saveMetadata(simplidfs::fileMetadataPath(),
                                      simplidfs::nodeRegistryPath());
-        metadataManager
-            .clearDirty(); // Clear dirty flag only after successful save
         Logger::getInstance().log(
             LogLevel::INFO, "[PersistenceThread] Metadata successfully saved.");
       } catch (const std::exception &e) {
@@ -184,13 +182,14 @@ int main(int argc, char *argv[]) {
   }
 
   Logger::getInstance().log(LogLevel::INFO, "Metaserver starting up...");
-  // Assuming loadMetadata is a public method of MetadataManager
-  // and metadataManager instance is accessible (declared extern above).
-  Logger::getInstance().log(
-      LogLevel::INFO,
-      "Loading metadata from file_metadata.dat and node_registry.dat");
-  metadataManager.loadMetadata(simplidfs::fileMetadataPath(),
-                               simplidfs::nodeRegistryPath());
+  try {
+    metadataManager.loadMetadata(simplidfs::fileMetadataPath(),
+                                 simplidfs::nodeRegistryPath());
+  } catch (const std::exception &e) {
+    std::cerr << "FATAL: Metaserver checkpoint restore failed: " << e.what()
+              << std::endl;
+    return 1;
+  }
 
   const char *id_env = std::getenv("RAFT_ID");
   const char *peers_env = std::getenv("RAFT_PEERS");
@@ -349,13 +348,13 @@ int main(int argc, char *argv[]) {
     try {
       metadataManager.saveMetadata(simplidfs::fileMetadataPath(),
                                    simplidfs::nodeRegistryPath());
-      metadataManager.clearDirty();
       Logger::getInstance().log(LogLevel::INFO,
                                 "Main: Final metadata save successful.");
     } catch (const std::exception &e) {
       Logger::getInstance().log(LogLevel::ERROR,
                                 "Main: Exception during final metadata save: " +
                                     std::string(e.what()));
+      return 1;
     }
   }
 

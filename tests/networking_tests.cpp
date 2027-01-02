@@ -93,6 +93,7 @@ TEST_F(NetworkingTest, ClientInitializationAndConnection) {
     std::cout << "[TEST LOG " << getTestTimestamp() << " TID: " << std::this_thread::get_id() << "] MainThread (ClientInit): Client connected. Disconnecting." << std::endl;
     client.Disconnect();
     ASSERT_FALSE(client.IsConnected());
+    EXPECT_EQ(client.GetRemoteIPAddress(), "127.0.0.1");
     if (serverThread.joinable()) serverThread.join();
     std::cout << "[TEST LOG " << getTestTimestamp() << " TID: " << std::this_thread::get_id() << "] MainThread (ClientInit): Server thread joined. Shutting down server." << std::endl;
     server.Shutdown();
@@ -2003,9 +2004,15 @@ TEST_F(NetworkingTest, FuseGetattrSimulation) {
     Networking::Server ns0(1234); ns0.startListening();
     Networking::Server ns1(1235); ns1.startListening();
     Networking::Server ns2(1236); ns2.startListening();
-    std::thread t0([&](){auto c=ns0.Accept();ns0.Receive(c);ns0.Send("",c);ns0.DisconnectClient(c);});
-    std::thread t1([&](){auto c=ns1.Accept();ns1.Receive(c);ns1.Send("",c);ns1.DisconnectClient(c);});
-    std::thread t2([&](){auto c=ns2.Accept();ns2.Receive(c);ns2.Send("",c);ns2.DisconnectClient(c);});
+    const auto confirm = [&](Networking::Server &server) {
+      auto client = server.Accept();
+      server.Receive(client);
+      server.Send("File " + testFilePath + " created successfully.", client);
+      server.DisconnectClient(client);
+    };
+    std::thread t0(confirm, std::ref(ns0));
+    std::thread t1(confirm, std::ref(ns1));
+    std::thread t2(confirm, std::ref(ns2));
 
     // Now add the file.
     int addFileResult = metadataManager.addFile(testFilePath, {"testnode0", "testnode1", "testnode2"}, testFileMode);
@@ -2459,4 +2466,57 @@ TEST_F(NetworkingTest, IsClientConnectedTracksClients) {
 
     client.Disconnect();
     server.Shutdown();
+}
+
+TEST_F(NetworkingTest, StaleDisconnectPreservesCurrentConnection) {
+  const int testPort = 12413;
+  Networking::Server server(testPort);
+  ASSERT_TRUE(server.startListening());
+
+  Networking::Client first("127.0.0.1", testPort);
+  auto oldConnection = server.Accept();
+  server.DisconnectClient(oldConnection);
+
+  Networking::Client second("127.0.0.1", testPort);
+  const auto currentConnection = server.Accept();
+  // Model descriptor reuse independently of the operating system allocator.
+  oldConnection.clientSocket = currentConnection.clientSocket;
+  EXPECT_FALSE(server.isClientConnected(oldConnection));
+  server.DisconnectClient(oldConnection);
+  EXPECT_TRUE(server.isClientConnected(currentConnection));
+  if (server.isClientConnected(currentConnection)) {
+    server.Send("still connected", currentConnection);
+    const auto response = second.Receive();
+    EXPECT_EQ(std::string(response.begin(), response.end()), "still connected");
+  }
+
+  server.Shutdown();
+}
+
+TEST_F(NetworkingTest, BinaryFileRequestAndRawReply) {
+  Networking::Server server(12397);
+  ASSERT_TRUE(server.startListening());
+  Networking::Client client("127.0.0.1", 12397);
+  ASSERT_TRUE(client.IsConnected());
+  const auto connection = server.Accept();
+
+  Message write{};
+  write._Type = MessageType::WriteFile;
+  write._Path = "/extent|test";
+  write._Offset = 4095;
+  write._Data = std::string("\0|%", 3);
+  write._Size = write._Data.size();
+  const auto wire = Message::Serialize(write);
+  ASSERT_EQ(client.Send(wire.c_str()), wire.size());
+  const auto bytes = server.Receive(connection);
+  const auto decoded =
+      Message::Deserialize(std::string(bytes.begin(), bytes.end()));
+  ASSERT_EQ(decoded._Path, write._Path);
+  ASSERT_EQ(decoded._Offset, write._Offset);
+  ASSERT_EQ(decoded._Size, write._Size);
+  ASSERT_EQ(decoded._Data, write._Data);
+
+  ASSERT_EQ(server.Send(decoded._Data, connection), decoded._Data.size());
+  const auto reply = client.Receive();
+  EXPECT_EQ(std::string(reply.begin(), reply.end()), write._Data);
 }
