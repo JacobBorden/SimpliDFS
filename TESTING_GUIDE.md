@@ -143,7 +143,9 @@ Run the [isolated two-host trial](docs/private_pilot.md) for positive FUSE
 file sync, process restart, heartbeat recovery and verified replacement.
 The runner uses two network namespaces and one disposable mount. It records
 application and virtual-link bytes in each direction. Its synthetic TLS
-credentials disappear when the test exits.
+credentials disappear when the test exits. The separate `returning.py` test
+covers a full 64 KiB file, a conflicting spare and the return of the original
+node. Each test measures its own transfer total.
 
 ## Mounted read failover after restart (default profile)
 

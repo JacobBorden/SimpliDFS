@@ -19,6 +19,9 @@ CERTS = Path("/tmp/test-certs")
 MAX_FRAME = 256 * 1024
 DROP_ACK = Path("/tmp/withhold-replacement-ack")
 DROPPED = Path("/tmp/replacement-ack-withheld")
+HOLD = Path("/tmp/hold-original-reply")
+HELD = Path("/tmp/original-reply-held")
+RELEASED = Path("/tmp/original-reply-forwarded")
 
 
 def certificates():
@@ -73,8 +76,16 @@ async def relay(side):
                     body == b"Checkpointed." and DROP_ACK.exists()):
                 DROPPED.touch()
                 return
+            held = (side == "left" and not request and port == PORTS["right"][0]
+                    and body == b"Checkpointed." and HOLD.exists())
+            if held:
+                HELD.touch()
+                while HOLD.exists():
+                    await asyncio.sleep(.01)
             dst.write(header + body)
             await dst.drain()
+            if held:
+                RELEASED.touch()
             if side == "left":  # Count each crossing once, including its length prefix.
                 op = None
                 if request:

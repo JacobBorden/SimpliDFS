@@ -263,10 +263,10 @@ class Pilot:
         return any(row.startswith(f"{name}|{LOOPBACK}:{NODES[name]}|") and row.endswith("|1")
                    for row in self.registry.read_text().splitlines())
 
-    def placement(self):
+    def placement(self, expected_size=len(DATA)):
         for row in self.files.read_text().splitlines():
             name, cid, _, size, ids = row.split("|")
-            if name == "probe" and cid and int(size) == len(DATA):
+            if name == "probe" and cid and int(size) == expected_size:
                 return cid, ids.split(",")
         return "", []
 
@@ -482,7 +482,7 @@ def exercise(state):
         pilot.stop(*pilot.running)
 
 
-def inside(build, state):
+def inside(build, state, scenario):
     check(os.getpid() == 1 and socket.if_nameindex() == [(1, "lo")],
           "must run in private PID and network namespaces")
     os.umask(0o077)
@@ -498,22 +498,22 @@ def inside(build, state):
             print("BINARY", name, sha(content))
     del files
     certificates()
-    exercise(state)
+    scenario(state)
 
 
-def main():
+def main(scenario=exercise, entry=__file__):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
     parser.add_argument("--inside", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.inside:
-        inside(args.build, args.inside)
+        inside(args.build, args.inside, scenario)
         return
     # The parent owns cleanup. Checkpoints are on disk; ephemeral keys, mounts,
     # test binaries and logs disappear when the private mount namespace exits.
     with tempfile.TemporaryDirectory(prefix="simplidfs-pilot-", dir=Path.home()) as tmp:
         command_line = ["unshare", "-Urnmpf", "--mount-proc", "--kill-child", sys.executable,
-                        "-Bu", str(Path(__file__).resolve()), str(args.build.resolve()),
+                        "-Bu", str(Path(entry).resolve()), str(args.build.resolve()),
                         "--inside", tmp]
         result = subprocess.run(command_line, timeout=200)
         sys.exit(result.returncode)

@@ -23,9 +23,10 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j2 --target metaserver node simpli_fuse_adapter PrivatePilotProfileTests
 ctest --test-dir build --output-on-failure -R 'PilotProfile|PrivateStart'
 python3 -B tests/private_pilot/run.py build
+python3 -B tests/private_pilot/returning.py build
 ```
 
-The last command uses two fresh network namespaces on **one computer**.
+Each Python command uses two fresh network namespaces on **one computer**.
 A direct virtual Ethernet pair has no default route. The harness creates a
 temporary CA, two endpoint identities, a third negative-test identity and a
 disposable cluster key. It runs the actual daemons and FUSE adapter. Disk
@@ -34,7 +35,7 @@ individual process kills. The directory is removed at the end. Certificates,
 logs and mounts live in a private tmpfs. The harness never takes real
 credentials, endpoint names or a pre-existing volume.
 
-A passing run checks the following sequence.
+The first run checks the following sequence.
 
 1. Only the expected loopback and virtual-link listeners exist. Missing client
    credentials and a client with the wrong identity are refused. A mismatched
@@ -64,6 +65,29 @@ The initial file must hash to
 and the overwrite to
 `ae482b45970fb2fa365e63720af71c83468e35fbba9f03949add064dc88f980e`
 with SHA-256. Encrypted checkpoint hashes vary between runs.
+
+## Returning original with a conflicting spare
+
+Run `returning.py` as a separate, disposable test. It writes a 65,536-byte
+binary file, syncs both copies and attempts one byte beyond the limit.
+The test stops all services and checks that a mismatched registry address
+and an oversized saved file are each refused. It restores the original
+fixture, restarts the services and verifies the full file independently.
+
+The test holds a completed checkpoint reply in the private relay. The real
+remote process is stopped and re-registers at the same endpoint from its
+original disk. The relay forwards the old reply before the client timeout.
+Sync must report `EIO` because the registration has changed. A fresh sync
+must succeed.
+
+An unassigned spare is then given a file of the same length with different
+content. After the remote node expires, the test requires one comparison,
+two subsequent heartbeats without another download, unchanged placement and
+a failed sync. Restarting the spare at its original address allows one new
+comparison. The original remote node must then return and restore successful
+sync without changing the spare. The two file hashes are
+`7daca2095d0438260fa849183dfc67faa459fdf4936e1bc91eec6b281b27e4c2`
+and `944044fe482bc4e91085c15c5a923a1b9e02eac98d3bce04997d6dbecd2a5b8d`.
 
 ## Read the counters
 
@@ -170,8 +194,12 @@ with writes and repair for that file. It requires a verified checkpoint
 (operation 50) at both registered slots, rechecks the placement, size and
 content ID, then publishes metadata. Repair requires a verified source,
 an actual pull (10) when empty, independent readback (49), and a successful
-checkpoint. A target holding different bytes is left untouched. Inspect it
-offline before deciding how to provision a clean replacement.
+checkpoint. A conflicting spare is left untouched and excluded from further
+repair attempts for this registration. The hold applies to that node as a
+repair target. It is held in memory, and a new registration or a metaserver
+restart permits another comparison. A heartbeat alone does not clear it.
+Transport failures remain retryable. Stop the trial on a conflict and inspect
+the spare offline before deciding how to provision a clean replacement.
 
 Use one writer, ordinary files, stable paths and explicit sync before
 stopping. On ambiguous failure, stop writes and inspect both copies. There

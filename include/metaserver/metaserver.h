@@ -17,6 +17,7 @@
 #include "utilities/raft.h"
 #include <algorithm> // Required for std::find
 #include <atomic>    // For std::atomic<bool>
+#include <cstdint>
 #include <ctime>     // Required for time(nullptr)
 #include <fstream>   // For std::ofstream, std::ifstream
 #include <iostream>
@@ -50,7 +51,10 @@ struct NodeInfo {
                         ///< node.
   bool isAlive; ///< Current liveness status of the node (true if responsive,
                 ///< false if timed out).
-  // Potentially other info: capacity, load, etc. could be added here.
+  // In-memory only. A new registration can refer to a fresh disk, even at
+  // the same address. Heartbeats neither clear a conflict nor change identity.
+  std::uint64_t registrationEpoch{0};
+  bool repairConflict{false};
 };
 
 /** @brief Timeout in seconds. If a node doesn't send a heartbeat within this
@@ -180,7 +184,9 @@ public:
     newNodeInfo.lastHeartbeat = time(nullptr); // Initialize lastHeartbeat
     newNodeInfo.isAlive = true;
 
-    registeredNodes[nodeIdentifier] = newNodeInfo;
+    auto &slot = registeredNodes[nodeIdentifier];
+    newNodeInfo.registrationEpoch = slot.registrationEpoch + 1;
+    slot = newNodeInfo;
     healthCache_.recordSuccess(nodeIdentifier);
     std::cout << "Node " << nodeIdentifier << " registered from " << nodeAddr
               << ":" << nodePrt << std::endl;

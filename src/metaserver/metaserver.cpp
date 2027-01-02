@@ -506,17 +506,17 @@ int MetadataManager::checkpointFile(const std::string &filename, uint32_t uid) {
   const auto cid = fileHashes.at(filename);
   if (nodes.size() != 2 || pilot->sameHost(nodes[0], nodes[1]) || cid.empty())
     return EIO;
-  std::vector<std::string> addresses;
+  std::vector<NodeInfo> peers;
   for (const auto &id : nodes) {
     const auto peer = registeredNodes.find(id);
     if (peer == registeredNodes.end() || !peer->second.isAlive)
       return EIO;
-    addresses.push_back(peer->second.nodeAddress);
+    peers.push_back(peer->second);
   }
   lock.unlock();
   try {
-    for (const auto &address : addresses)
-      if (!checkpointReplica(address, filename, size, cid, uid))
+    for (const auto &peer : peers)
+      if (!checkpointReplica(peer.nodeAddress, filename, size, cid, uid))
         return EIO;
 
     lock.lock();
@@ -525,7 +525,8 @@ int MetadataManager::checkpointFile(const std::string &filename, uint32_t uid) {
       return EIO;
     for (size_t i = 0; i < nodes.size(); ++i) {
       const auto &peer = registeredNodes.at(nodes[i]);
-      if (!peer.isAlive || peer.nodeAddress != addresses[i])
+      if (!peer.isAlive || peer.nodeAddress != peers[i].nodeAddress ||
+          peer.registrationEpoch != peers[i].registrationEpoch)
         return EIO;
     }
     saveMetadataLocked(simplidfs::fileMetadataPath(),
@@ -536,10 +537,13 @@ int MetadataManager::checkpointFile(const std::string &filename, uint32_t uid) {
   }
 }
 
-static void copyReplica(const std::string &filename,
-                        const std::string &sourceAddress,
-                        const std::string &targetAddress, uint64_t size,
-                        const std::string &cid) {
+// A readable but divergent pilot spare requires a new registration before
+// another attempt. Keep transport failures retryable and separate from this.
+enum class CopyResult { Verified, Conflict };
+static CopyResult copyReplica(const std::string &filename,
+                              const std::string &sourceAddress,
+                              const std::string &targetAddress, uint64_t size,
+                              const std::string &cid) {
   const auto endpoint = simplidfs::parseReplicaEndpoint(targetAddress);
   if (!endpoint)
     throw std::invalid_argument("invalid replacement endpoint");
@@ -561,11 +565,9 @@ static void copyReplica(const std::string &filename,
   constexpr auto strict = simplidfs::ReadPolicy::RequireStatus;
   try {
     const auto prior = simplidfs::readReplica(ip, port, filename, strict);
-    if (simplidfs::pilot::active()) {
-      if (!matchesFile(prior, size, cid))
-        throw std::runtime_error("replacement already contains different data");
-      return;
-    }
+    if (simplidfs::pilot::active())
+      return matchesFile(prior, size, cid) ? CopyResult::Verified
+                                           : CopyResult::Conflict;
   } catch (const simplidfs::ReplicaNotFound &) {
     request(MessageType::WriteFile,
             "File " + filename + " created successfully.");
@@ -574,6 +576,7 @@ static void copyReplica(const std::string &filename,
   if (!matchesFile(simplidfs::readReplica(ip, port, filename, strict), size,
                    cid))
     throw std::runtime_error("replacement differs from acknowledged file");
+  return CopyResult::Verified;
 }
 
 void MetadataManager::repairReplica(const std::string &filename,
@@ -596,7 +599,13 @@ void MetadataManager::repairReplica(const std::string &filename,
     return; // Legacy size alone cannot qualify a new replica.
   const auto size = fileSizes.at(filename);
   using Peer = std::pair<std::string, std::string>;
-  std::vector<Peer> sources, targets;
+  std::vector<Peer> sources;
+  struct RepairTarget {
+    std::string id;
+    std::string address;
+    std::uint64_t epoch;
+  };
+  std::vector<RepairTarget> targets;
   std::unordered_set<std::string> addresses;
   for (const auto &id : nodes) {
     const auto it = registeredNodes.find(id);
@@ -606,11 +615,11 @@ void MetadataManager::repairReplica(const std::string &filename,
     if (it->second.isAlive)
       sources.emplace_back(id, it->second.nodeAddress);
   }
+  const auto pilot = simplidfs::pilot::active();
   for (const auto &[id, node] : registeredNodes) {
-    const auto pilot = simplidfs::pilot::active();
     if (node.isAlive && !addresses.count(node.nodeAddress) &&
-        (!pilot || pilot->sameHost(id, failed)))
-      targets.emplace_back(id, node.nodeAddress);
+        (!pilot || (!node.repairConflict && pilot->sameHost(id, failed))))
+      targets.push_back({id, node.nodeAddress, node.registrationEpoch});
   }
   if (targets.empty())
     return;
@@ -639,11 +648,27 @@ void MetadataManager::repairReplica(const std::string &filename,
   if (current == sources.end())
     return;
 
-  for (const auto &[target, destination] : targets) {
+  for (const auto &[target, destination, epoch] : targets) {
     try {
-      copyReplica(filename, current->second, destination, size, cid);
-      if (simplidfs::pilot::active() &&
-          !checkpointReplica(destination, filename, size, cid, 0))
+      if (copyReplica(filename, current->second, destination, size, cid) ==
+          CopyResult::Conflict) {
+        // A mismatch is a data conflict, not a liveness failure. Avoid
+        // downloading the same bytes across the private link every sweep.
+        {
+          std::lock_guard<std::mutex> guard(metadataMutex);
+          const auto peer = registeredNodes.find(target);
+          if (peer != registeredNodes.end() &&
+              peer->second.registrationEpoch == epoch &&
+              peer->second.nodeAddress == destination)
+            peer->second.repairConflict = true;
+        }
+        Logger::getInstance().log(
+            LogLevel::WARN,
+            "Repair target " + target +
+                " holds different data. Inspect before re-registering.");
+        continue;
+      }
+      if (pilot && !checkpointReplica(destination, filename, size, cid, 0))
         throw std::runtime_error("replacement checkpoint not confirmed");
     } catch (const std::exception &e) {
       healthCache_.recordFailure(target);
@@ -655,6 +680,8 @@ void MetadataManager::repairReplica(const std::string &filename,
     const auto peer = registeredNodes.find(target);
     if (!offline() || peer == registeredNodes.end() || !peer->second.isAlive ||
         peer->second.nodeAddress != destination ||
+        (pilot && (peer->second.registrationEpoch != epoch ||
+                   peer->second.repairConflict)) ||
         healthCache_.state(target) == NodeState::DEAD ||
         !fileMetadata.count(filename) || fileMetadata.at(filename) != nodes ||
         fileSizes.at(filename) != size || fileHashes.at(filename) != cid)
