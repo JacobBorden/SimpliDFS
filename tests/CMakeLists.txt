@@ -72,6 +72,12 @@ configure_file("${PROJECT_SOURCE_DIR}/rbac_policy.yaml"
 include(GoogleTest)
 gtest_discover_tests(SimpliDFSTests)
 
+# Keep process-wide environment and umask tests out of the shared test binary.
+add_executable(PrivatePilotProfileTests private_pilot/profile_test.cpp)
+target_include_directories(PrivatePilotProfileTests PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(PrivatePilotProfileTests PRIVATE gtest_main Threads::Threads)
+gtest_discover_tests(PrivatePilotProfileTests)
+
 #-- - Add FUSE Concurrency Test -- -
 #Add executable for the FUSE concurrency test
 add_executable(SimpliDFSFuseRandomWriteTest

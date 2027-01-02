@@ -45,7 +45,9 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(libsodium)
 
 set(SODIUM_INCLUDE_DIRS ${libsodium_SOURCE_DIR}/src/libsodium/include)
-set(SODIUM_LIBRARIES sodium)
+# Upstream does not build a CMake target. Permit a verified static archive
+# instead of silently picking the first -lsodium on the system link path.
+find_library(SODIUM_LIBRARIES NAMES sodium REQUIRED)
 
 # Find Boost for the REST server
 set(Boost_USE_STATIC_LIBS ON)

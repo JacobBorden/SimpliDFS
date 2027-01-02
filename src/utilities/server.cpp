@@ -1,11 +1,12 @@
 #include "utilities/server.h"
 #include "utilities/logger.h" // Ensure logger is included for Logger::getInstance()
+#include "utilities/private_pilot.hpp"
 #include "utilities/svid_fetcher.h"
 #include <algorithm> // For std::find
 #include <atomic>
-#include <chrono>    // For timestamp components (used by getNetworkTimestamp)
-#include <iomanip>   // For std::put_time (used by getNetworkTimestamp)
-#include <iostream>  // For std::cout (verbose logging)
+#include <chrono>   // For timestamp components (used by getNetworkTimestamp)
+#include <iomanip>  // For std::put_time (used by getNetworkTimestamp)
+#include <iostream> // For std::cout (verbose logging)
 #include <limits>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -171,14 +172,16 @@ bool Networking::Server::CreateServerSocketInternal() {
 
   if (addressFamily == AF_INET6) {
     serverInfo6.sin6_family = AF_INET6;
-    serverInfo6.sin6_addr = in6addr_any;
+    serverInfo6.sin6_addr =
+        simplidfs::pilot::active() ? in6addr_loopback : in6addr_any;
     serverInfo6.sin6_port = htons(portNumber_);
     serverInfo6.sin6_flowinfo = 0;
     serverInfo6.sin6_scope_id = 0;
     serverInfo.sin_family = AF_INET6; // for functions still using serverInfo
   } else {
     serverInfo.sin_family = AF_INET;
-    serverInfo.sin_addr.s_addr = htonl(INADDR_ANY); // Listen on all interfaces
+    serverInfo.sin_addr.s_addr =
+        htonl(simplidfs::pilot::active() ? INADDR_LOOPBACK : INADDR_ANY);
     serverInfo.sin_port = htons(portNumber_);       // Use member variable
   }
 
@@ -504,6 +507,16 @@ Networking::ClientConnection Networking::Server::Accept() {
     }
   }
 
+  if (simplidfs::pilot::active()) {
+    const timeval timeout{120, 0}; // Also bounds idle persistent FUSE clients.
+    if (setsockopt(client.clientSocket, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                   sizeof timeout) ||
+        setsockopt(client.clientSocket, SOL_SOCKET, SO_SNDTIMEO, &timeout,
+                   sizeof timeout)) {
+      CLOSESOCKET(client.clientSocket);
+      throw std::runtime_error("failed to bound private connection");
+    }
+  }
   // A socket descriptor may be reused before a stale handle is cleaned up.
   static std::atomic<std::uint64_t> nextConnectionId{1};
   client.connectionId =
@@ -940,6 +953,11 @@ Networking::Server::Receive(Networking::ClientConnection client) {
   }
 
   uint32_t payloadLength = ntohl(netPayloadLength);
+  if (simplidfs::pilot::active() &&
+      payloadLength > simplidfs::pilot::FrameLimit) {
+    DisconnectClient(client);
+    return {};
+  }
   Logger::getInstance().log(
       LogLevel::DEBUG, "[Server::Receive from " + GetClientIPAddress(client) +
                            "] Header received. Payload length = " +

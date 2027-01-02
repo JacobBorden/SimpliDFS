@@ -114,6 +114,9 @@ private:
   }
 
   void repairReplica(const std::string &filename, const std::string &failed);
+  // The caller holds metadataMutex until publication completes.
+  void saveMetadataLocked(const std::string &fileMetadataPath,
+                          const std::string &nodeRegistryPath);
 
   // Caller holds the per-file lock. Returns physical bytes before zero padding.
   int readVerifiedFile(const std::string &filename, std::string &data,
@@ -206,6 +209,10 @@ public:
   /// Thread-safe. Mark offline nodes and retry unresolved replicas. Network
   /// operations serialize with writes to the same file, outside metadataMutex.
   void checkForDeadNodes();
+
+  /// Thread-safe. Serialize with writes to this path and require two
+  /// independently placed, CID-matched checkpoints. Pilot only.
+  int checkpointFile(const std::string &filename, uint32_t uid);
 
   // Add a new file and associate nodes to store the chunks
   /**

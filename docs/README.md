@@ -3,6 +3,7 @@
 This directory contains design notes and technical references for the SimpliDFS project. Each file focuses on a particular subsystem or deployment concern.
 
 ## Available Documents
+- [Private two-host replica pilot](private_pilot.md) covers FUSE recovery and repair.
 - `overview.md` - high-level architecture and directory layout.
 - `blockio_proto.md` - prototype for a streaming block storage abstraction.
 - `fedramp_mapping.md` - mapping of project features to FedRAMP controls.

@@ -98,7 +98,10 @@ enum class MessageType {
   ReadReplica,
   /// _Filename, _Size and _Content identify the exact stored file, byte count
   /// and CID. Only "Checkpointed." confirms a synced local node checkpoint.
-  CheckpointReplica
+  CheckpointReplica,
+  /// Private pilot only. Require both node checkpoints before saving metadata.
+  CheckpointFile,
+  CheckpointFileResponse
 };
 
 /**
