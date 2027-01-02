@@ -5,6 +5,7 @@
 #include "utilities/key_manager.hpp"
 #include "utilities/logger.h"           // For Logger
 #include "utilities/networkexception.h" // For Networking::NetworkException
+#include "utilities/private_pilot.hpp"
 #include "utilities/prometheus_server.h"
 #include "utilities/raft.h"
 #include "utilities/server.h" // For Networking::Server, Networking::ClientConnection
@@ -84,14 +85,20 @@ void persistence_thread_function() {
         break;
       }
     }
-    // lock is released after wait_for returns if not due to predicate, or if
-    // predicate true. Re-acquire if necessary, or operate if lock still held
-    // and predicate was false (timeout path)
+    lock.unlock();
 
     // Timeout occurred, proceed with periodic save if server is still running
     if (!g_server_running.load())
       break; // Check again after timeout
 
+    if (simplidfs::pilot::active()) {
+      try {
+        metadataManager.checkForDeadNodes();
+      } catch (const std::exception &) {
+        Logger::getInstance().log(LogLevel::WARN,
+                                  "Replica sweep failed; retrying");
+      }
+    }
     if (metadataManager.isDirty()) {
       Logger::getInstance().log(
           LogLevel::INFO,
@@ -123,6 +130,14 @@ void persistence_thread_function() {
 }
 
 int main(int argc, char *argv[]) {
+  try {
+    simplidfs::pilot::runtime.configure(argc, argv,
+                                        simplidfs::pilot::Role::Metadata);
+  } catch (const std::exception &e) {
+    std::cerr << "FATAL: " << e.what() << std::endl;
+    return 1;
+  }
+
   // Ignore SIGPIPE: prevents termination if writing to a closed socket
   signal(SIGPIPE, SIG_IGN);
 
@@ -155,7 +170,8 @@ int main(int argc, char *argv[]) {
       std::filesystem::create_directories(logDir);
     } catch (...) {
     }
-    Logger::init(logDir + "/metaserver.log", LogLevel::DEBUG);
+    Logger::init(logDir + "/metaserver.log",
+                 simplidfs::pilot::active() ? LogLevel::WARN : LogLevel::DEBUG);
   } catch (const std::exception &e) {
     std::cerr << "FATAL: Logger initialization failed for metaserver: "
               << e.what() << std::endl;
@@ -191,41 +207,40 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
-  const char *id_env = std::getenv("RAFT_ID");
-  const char *peers_env = std::getenv("RAFT_PEERS");
-  std::string raft_id = id_env ? id_env : "metaserver";
-  std::vector<std::string> peers;
-  if (peers_env) {
-    std::stringstream ss(peers_env);
-    std::string p;
-    while (std::getline(ss, p, ',')) {
-      if (!p.empty())
-        peers.push_back(p);
+  // The pilot has one metadata authority and no metrics listener.
+  if (!simplidfs::pilot::active()) {
+    const char *id_env = std::getenv("RAFT_ID");
+    const char *peers_env = std::getenv("RAFT_PEERS");
+    std::string raft_id = id_env ? id_env : "metaserver";
+    std::vector<std::string> peers;
+    if (peers_env) {
+      std::stringstream ss(peers_env);
+      std::string p;
+      while (std::getline(ss, p, ',')) {
+        if (!p.empty())
+          peers.push_back(p);
+      }
     }
+    gRaftNode = std::make_unique<RaftNode>(
+        raft_id, peers, [](const std::string &addr, const Message &m) {
+          try {
+            std::string ip = addr.substr(0, addr.find(':'));
+            int port = std::stoi(addr.substr(addr.find(':') + 1));
+            Networking::Client c(ip.c_str(), port);
+            c.Send(Message::Serialize(m).c_str());
+            c.Disconnect();
+          } catch (const std::exception &e) {
+            Logger::getInstance().log(LogLevel::ERROR,
+                                      std::string("[RaftSend] ") + e.what());
+          }
+        });
+    gRaftNode->setApplyCallback([](const std::vector<RaftLogEntry> &log) {
+      metadataManager.applyRaftLog(log);
+    });
+    gRaftNode->start();
+    metadataManager.setRaftNode(gRaftNode.get());
+    PrometheusServer::start(9100);
   }
-  gRaftNode = std::make_unique<RaftNode>(
-      raft_id, peers, [](const std::string &addr, const Message &m) {
-        try {
-          std::string ip = addr.substr(0, addr.find(':'));
-          int port = std::stoi(addr.substr(addr.find(':') + 1));
-          Networking::Client c(ip.c_str(), port);
-          c.Send(Message::Serialize(m).c_str());
-          c.Disconnect();
-        } catch (const std::exception &e) {
-          Logger::getInstance().log(LogLevel::ERROR,
-                                    std::string("[RaftSend] ") + e.what());
-        }
-      });
-  gRaftNode->setApplyCallback([](const std::vector<RaftLogEntry> &log) {
-    metadataManager.applyRaftLog(log);
-  });
-  gRaftNode->start();
-  metadataManager.setRaftNode(gRaftNode.get());
-  PrometheusServer::start(9100);
-
-  Logger::getInstance().log(LogLevel::INFO,
-                            "Main: Starting persistence thread.");
-  std::thread persist_thread(persistence_thread_function);
 
   Networking::Server local_server(
       port); // Create server instance with parsed port
@@ -247,6 +262,10 @@ int main(int argc, char *argv[]) {
                                   std::to_string(local_server.GetPort()));
     return 1; // Exit if server cannot start
   }
+  Logger::getInstance().log(LogLevel::INFO,
+                            "Main: Starting persistence thread.");
+  std::thread persist_thread(persistence_thread_function);
+
   std::cerr
       << "DIAGNOSTIC: Returned from startListening() call. ServerIsRunning: "
       << (local_server.ServerIsRunning() ? "true" : "false") << std::endl;
@@ -262,6 +281,11 @@ int main(int argc, char *argv[]) {
       std::cerr << "DIAGNOSTIC: Top of while(true) accept loop." << std::endl;
       try {
         Networking::ClientConnection client = local_server.Accept();
+        if (simplidfs::pilot::active() &&
+            local_server.getClients().size() > simplidfs::pilot::ClientLimit) {
+          local_server.DisconnectClient(client);
+          continue;
+        }
         // Assuming client.clientSocket is accessible and is the raw socket
         // descriptor. On POSIX, an invalid socket descriptor is often < 0. This
         // is a placeholder check; a proper check might involve client.isValid()

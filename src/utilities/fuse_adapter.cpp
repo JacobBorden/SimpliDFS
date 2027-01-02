@@ -3,6 +3,7 @@
 #include "utilities/logger.h"
 #include "utilities/message.h" // For Message, MessageType
 #include "utilities/metrics.h"
+#include "utilities/private_pilot.hpp"
 #include "utilities/replica_read.h"
 // Standard C++ headers
 #include <algorithm> // For std::min
@@ -199,7 +200,17 @@ static bool ensure_metadata_connection_locked(SimpliDfsFuseData *data) {
 // main function for the FUSE adapter
 int main(int argc, char *argv[]) {
   try {
-    Logger::init("/tmp/fuse_adapter_main.log", LogLevel::DEBUG);
+    simplidfs::pilot::runtime.configure(argc, argv,
+                                        simplidfs::pilot::Role::Mount);
+  } catch (const std::exception &e) {
+    std::cerr << "FATAL: " << e.what() << std::endl;
+    return 1;
+  }
+
+  try {
+    Logger::init(simplidfs::pilot::active() ? "adapter.log"
+                                            : "/tmp/fuse_adapter_main.log",
+                 simplidfs::pilot::active() ? LogLevel::WARN : LogLevel::DEBUG);
   } catch (const std::exception &e) {
     std::cerr << getCurrentTimestamp()
               << " [FUSE_ADAPTER] FATAL: Failed to initialize logger: "
@@ -744,7 +755,7 @@ int simpli_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
     std::istringstream name_stream(res_msg._Data);
     std::string name_token;
     while (std::getline(name_stream, name_token,
-                        ' ')) { // Corrected: char literal ' '
+                        '\0')) { // Corrected: char literal '\0'
       if (!name_token.empty()) {
         filler(buf, name_token.c_str(), NULL, 0, (enum fuse_fill_dir_flags)0);
       }
@@ -1768,9 +1779,30 @@ int simpli_utimens(const char *path, const struct timespec tv[2],
 
 int simpli_fsync(const char *path, int datasync, struct fuse_file_info *fi) {
   (void)datasync;
-  (void)fi;
-  (void)path;
-  // Neither data nor metadata persistence is confirmed by a write reply.
   // FUSE treats ENOSYS as success, including on subsequent sync requests.
-  return -EOPNOTSUPP;
+  if (!simplidfs::pilot::active())
+    return -EOPNOTSUPP;
+  auto *data = get_fuse_data();
+  if (!data || !data->metadata_client || !path || !*path || !fi)
+    return -EIO;
+
+  std::lock_guard<std::mutex> lock(data->metadata_client_mutex);
+  try {
+    if (!ensure_metadata_connection_locked(data))
+      return -EIO;
+    Message request{};
+    request._Type = MessageType::CheckpointFile;
+    request._Path = path;
+    request._Uid = fuse_get_context()->uid;
+    if (data->metadata_client->Send(Message::Serialize(request).c_str()) <= 0)
+      return -EIO;
+    const auto reply = Message::Deserialize(
+        simplidfs::receiveReadFrame(*data->metadata_client));
+    if (reply._Type != MessageType::CheckpointFileResponse ||
+        reply._Path != path || reply._ErrorCode != 0)
+      return -EIO;
+    return 0;
+  } catch (const std::exception &) {
+    return -EIO;
+  }
 }

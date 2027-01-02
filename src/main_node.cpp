@@ -2,6 +2,7 @@
 #include "utilities/fips.h"
 #include "utilities/key_manager.hpp"
 #include "utilities/logger.h"
+#include "utilities/private_pilot.hpp"
 #include "utilities/var_dir.hpp"
 #include <atomic>
 #include <chrono> // For std::chrono::seconds
@@ -46,6 +47,14 @@ constexpr auto SaveInterval = std::chrono::seconds(30);
 void handle_signal(int) { g_running = false; }
 
 int main(int argc, char *argv[]) {
+  try {
+    simplidfs::pilot::runtime.configure(argc, argv,
+                                        simplidfs::pilot::Role::Node);
+  } catch (const std::exception &e) {
+    std::cerr << "FATAL: " << e.what() << std::endl;
+    return 1;
+  }
+
   if (argc < 5) {
     std::cerr << "Usage: " << argv[0]
               << " <NodeName> <Port> <MetaserverAddress> <MetaserverPort> "
@@ -54,6 +63,8 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
+  if (simplidfs::pilot::active())
+    std::signal(SIGPIPE, SIG_IGN);
   std::string nodeName = argv[1];
   int port = 0;
   try {
@@ -83,7 +94,8 @@ int main(int argc, char *argv[]) {
       std::filesystem::create_directories(logDir);
     } catch (...) {
     }
-    Logger::init(logDir + "/" + nodeName + ".log", LogLevel::INFO);
+    Logger::init(logDir + "/" + nodeName + ".log",
+                 simplidfs::pilot::active() ? LogLevel::WARN : LogLevel::INFO);
   } catch (const std::exception &e) {
     std::cerr << "FATAL: Logger initialization failed for node " << nodeName
               << ": " << e.what() << std::endl;

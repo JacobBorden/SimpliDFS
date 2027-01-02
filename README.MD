@@ -1,6 +1,15 @@
-#SimpliDFS
+# SimpliDFS
 
 SimpliDFS is a distributed file system project designed to manage files across multiple nodes. The system includes components for metadata management, file operations, message handling, and will soon include network communication between nodes for efficient file distribution and fault tolerance.
+
+## Private two-host trial
+
+The [private replica pilot](docs/private_pilot.md) exercises the metaserver,
+two storage nodes and a real FUSE mount in separate Linux networks. It tests
+checkpointed writes, restart recovery, lost acknowledgements and replacement
+of a failed node. Use the isolated synthetic runner before considering a host
+trial. The profile requires an existing authenticated private transport on
+separate machines. The ordinary invocation keeps three replicas.
 
 ## Features
 

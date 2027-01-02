@@ -8,6 +8,7 @@
 #include "utilities/logger.h" // Include the Logger header
 #include "utilities/merkle_tree.hpp"
 #include "utilities/metrics.h"
+#include "utilities/private_pilot.hpp"
 #include <cppcodec/base64_rfc4648.hpp>
 #include <yaml-cpp/yaml.h>
 
@@ -52,6 +53,9 @@ FileSystem::FileSystem(int compression_level,
 
 bool FileSystem::createFile(const std::string &_pFilename) {
   std::unique_lock<std::mutex> lock(_Mutex);
+  if (simplidfs::pilot::active() &&
+      (_Files.size() >= simplidfs::pilot::FileCount || _pFilename.size() > 255))
+    return false;
   if (_Files.count(_pFilename)) {
     Logger::getInstance().log(LogLevel::WARN,
                               "Attempted to create file that already exists: " +
@@ -68,6 +72,9 @@ bool FileSystem::createFile(const std::string &_pFilename) {
 bool FileSystem::writeFile(const std::string &_pFilename,
                            const std::string &_pContent) {
   std::unique_lock<std::mutex> lock(_Mutex);
+  if (simplidfs::pilot::active() &&
+      _pContent.size() > simplidfs::pilot::FileLimit)
+    return false;
   if (!_Files.count(_pFilename)) {
     Logger::getInstance().log(LogLevel::ERROR,
                               "Attempted to write to non-existent file: " +
@@ -211,6 +218,11 @@ FileSystem::readFileLocked(const std::string &_pFilename) {
     size_t encrypted_size =
         std::stoul(encrypted_size_str); // size of data before compression (i.e.
                                         // encrypted data size)
+
+    if (simplidfs::pilot::active() &&
+        encrypted_size > simplidfs::pilot::FileLimit +
+                             crypto_aead_xchacha20poly1305_ietf_ABYTES)
+      throw std::runtime_error("private replica exceeds file quota");
 
     // 2. Retrieve the cluster encryption key
     std::array<unsigned char, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> key;
@@ -660,6 +672,10 @@ bool readCheckpoint(const std::string &path, std::string &bytes) {
     return false;
 
   // A short read must not turn a valid YAML prefix into the whole checkpoint.
+  if (simplidfs::pilot::active() &&
+      (info.st_size < 0 ||
+       static_cast<uint64_t>(info.st_size) > simplidfs::pilot::CheckpointLimit))
+    return false;
   bytes.resize(info.st_size);
   size_t offset = 0;
   while (offset < bytes.size()) {
@@ -735,9 +751,24 @@ bool FileSystem::loadState(const std::string &path) {
     }
   }
 
+  if (simplidfs::pilot::active() && files.size() > simplidfs::pilot::FileCount)
+    return false;
   _Files.swap(files);
   _FileXattrs.swap(attributes);
   try {
+    // Check the configured key and each decrypted CID before registration.
+    // A failed restore must not replace the last good state on disk.
+    if (simplidfs::pilot::active()) {
+      for (const auto &entry : _Files) {
+        const auto read = readFileLocked(entry.first);
+        if (entry.first.size() > 255 || read.error ||
+            read.data.size() > simplidfs::pilot::FileLimit) {
+          _Files.swap(files);
+          _FileXattrs.swap(attributes);
+          return false;
+        }
+      }
+    }
     updateStorageMetric();
   } catch (...) {
     _Files.swap(files);

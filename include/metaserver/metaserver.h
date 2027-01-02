@@ -17,6 +17,7 @@
 #include "utilities/raft.h"
 #include <algorithm> // Required for std::find
 #include <atomic>    // For std::atomic<bool>
+#include <cstdint>
 #include <ctime>     // Required for time(nullptr)
 #include <fstream>   // For std::ofstream, std::ifstream
 #include <iostream>
@@ -50,7 +51,10 @@ struct NodeInfo {
                         ///< node.
   bool isAlive; ///< Current liveness status of the node (true if responsive,
                 ///< false if timed out).
-  // Potentially other info: capacity, load, etc. could be added here.
+  // In-memory only. A new registration can refer to a fresh disk, even at
+  // the same address. Heartbeats neither clear a conflict nor change identity.
+  std::uint64_t registrationEpoch{0};
+  bool repairConflict{false};
 };
 
 /** @brief Timeout in seconds. If a node doesn't send a heartbeat within this
@@ -114,6 +118,9 @@ private:
   }
 
   void repairReplica(const std::string &filename, const std::string &failed);
+  // The caller holds metadataMutex until publication completes.
+  void saveMetadataLocked(const std::string &fileMetadataPath,
+                          const std::string &nodeRegistryPath);
 
   // Caller holds the per-file lock. Returns physical bytes before zero padding.
   int readVerifiedFile(const std::string &filename, std::string &data,
@@ -177,7 +184,9 @@ public:
     newNodeInfo.lastHeartbeat = time(nullptr); // Initialize lastHeartbeat
     newNodeInfo.isAlive = true;
 
-    registeredNodes[nodeIdentifier] = newNodeInfo;
+    auto &slot = registeredNodes[nodeIdentifier];
+    newNodeInfo.registrationEpoch = slot.registrationEpoch + 1;
+    slot = newNodeInfo;
     healthCache_.recordSuccess(nodeIdentifier);
     std::cout << "Node " << nodeIdentifier << " registered from " << nodeAddr
               << ":" << nodePrt << std::endl;
@@ -206,6 +215,10 @@ public:
   /// Thread-safe. Mark offline nodes and retry unresolved replicas. Network
   /// operations serialize with writes to the same file, outside metadataMutex.
   void checkForDeadNodes();
+
+  /// Thread-safe. Serialize with writes to this path and require two
+  /// independently placed, CID-matched checkpoints. Pilot only.
+  int checkpointFile(const std::string &filename, uint32_t uid);
 
   // Add a new file and associate nodes to store the chunks
   /**

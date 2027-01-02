@@ -137,7 +137,17 @@ cmake --build build --target node
 unshare -Urnmpf --mount-proc --kill-child python3 tests/node_checkpoint_status.py build/node
 ```
 
-## Mounted read failover after restart
+## Checkpointed private pilot
+
+Run the [isolated two-host trial](docs/private_pilot.md) for positive FUSE
+file sync, process restart, heartbeat recovery and verified replacement.
+The runner uses two network namespaces and one disposable mount. It records
+application and virtual-link bytes in each direction. Its synthetic TLS
+credentials disappear when the test exits. The separate `returning.py` test
+covers a full 64 KiB file, a conflicting spare and the return of the original
+node. Each test measures its own transfer total.
+
+## Mounted read failover after restart (default profile)
 
 Run this opt-in test from the source root on Linux with Python 3, FUSE 3,
 access to /dev/fuse, iproute2 and unprivileged user namespaces enabled.
@@ -173,7 +183,7 @@ restart on a fresh mount with only the other two nodes.
 
 Run without either flag for the strict durability gate. It requires successful
 `fsync` followed by exact recovery of the overwrite after immediate process
-loss. It currently fails at sync. Neither control proves power-loss safety,
+loss. The default profile refuses sync. Neither control proves power-loss safety,
 key recovery or repair.
 
 ## Fuzz Testing

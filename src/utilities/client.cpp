@@ -1,16 +1,17 @@
 #include "utilities/client.h" // include the header file for the client class
-#include "utilities/networkexception.h" // Include the NetworkException header
 #include "utilities/logger.h" // Include the Logger header
-#include <string>   // Required for std::to_string
-#include <sys/socket.h> // For SO_RCVTIMEO on POSIX
-#include <thread>         // For std::this_thread::sleep_for
-#include <chrono>         // For std::chrono::seconds, std::chrono::milliseconds
-#include <cmath>          // For std::pow
-#include <iostream>       // For std::cout (verbose logging)
-#include <iomanip>        // For std::put_time
-#include <sstream>        // For std::ostringstream
-#include <openssl/ssl.h>
+#include "utilities/networkexception.h" // Include the NetworkException header
+#include "utilities/private_pilot.hpp"
+#include <chrono>   // For std::chrono::seconds, std::chrono::milliseconds
+#include <cmath>    // For std::pow
+#include <iomanip>  // For std::put_time
+#include <iostream> // For std::cout (verbose logging)
 #include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <sstream>      // For std::ostringstream
+#include <string>       // Required for std::to_string
+#include <sys/socket.h> // For SO_RCVTIMEO on POSIX
+#include <thread>       // For std::this_thread::sleep_for
 
 // Helper for timestamp logging in client.cpp and server.cpp
 static std::string getNetworkTimestamp() {
@@ -106,6 +107,10 @@ bool Networking::Client::InitClientSocket()
 namespace {
 int resolveClientAddress(PCSTR host, const char *port, const addrinfo &hints,
                          std::shared_ptr<addrinfo> &result) {
+  if (const auto pilot = simplidfs::pilot::active();
+      pilot && (!host || !port || hints.ai_socktype != SOCK_STREAM ||
+                !pilot->permits(host, simplidfs::pilot::Profile::port(port))))
+    throw std::invalid_argument("unexpected private pilot endpoint");
   addrinfo *addresses = nullptr;
   const int error = getaddrinfo(host, port, &hints, &addresses);
   if (error == 0) {
@@ -249,6 +254,19 @@ bool Networking::Client::CreateClientSocket(PCSTR _pHost, int _pPort)
 // Connect to the server
 bool Networking::Client::ConnectClientSocket()
 {
+  if (simplidfs::pilot::active()) {
+    // Bound local connection, read and forwarding stalls before sending.
+    const timeval timeout{5, 0};
+    if (setsockopt(connectionSocket, SOL_SOCKET, SO_SNDTIMEO, &timeout,
+                   sizeof timeout) ||
+        setsockopt(connectionSocket, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                   sizeof timeout)) {
+      CLOSESOCKET(connectionSocket);
+      clientIsConnected = false;
+      throw std::runtime_error("failed to bound private client");
+    }
+  }
+
     // Connect to the server using the hostAddressInfo from getaddrinfo
     int errorCode = connect(connectionSocket, hostAddressInfo->ai_addr, hostAddressInfo->ai_addrlen);
     if (errorCode)
@@ -362,6 +380,9 @@ int Networking::Client::Send(PCSTR _pSendBuffer)
     }
 
     size_t payloadLength = strlen(_pSendBuffer);
+    if (simplidfs::pilot::active() &&
+        payloadLength > simplidfs::pilot::FrameLimit)
+      throw std::length_error("private pilot request too large");
     uint32_t netPayloadLength = htonl(static_cast<uint32_t>(payloadLength));
 
     Logger::getInstance().log(LogLevel::DEBUG, "[Client::Send] Sending header: payloadLength = " + std::to_string(payloadLength));
@@ -553,6 +574,11 @@ std::vector<char> Networking::Client::Receive() {
     }
 
     uint32_t payloadLength = ntohl(netPayloadLength);
+    if (simplidfs::pilot::active() &&
+        payloadLength > simplidfs::pilot::FrameLimit) {
+      Disconnect();
+      throw std::length_error("private pilot reply too large");
+    }
     Logger::getInstance().log(LogLevel::DEBUG, "[Client::Receive] Header received. Payload length = " + std::to_string(payloadLength));
 
     if (payloadLength == 0) {

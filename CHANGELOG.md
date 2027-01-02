@@ -1,3 +1,12 @@
+## [0.12.0] - 2027-01-02
+### Added
+- Add an opt-in, loopback-only profile for two storage hosts behind an existing authenticated transport. Keep one metadata authority and require separate private state directories.
+- Confirm both verified node checkpoints and metadata before acknowledging pilot file sync. Monitor heartbeats and checkpoint a verified replacement before changing placement.
+- Exercise real FUSE recovery and repair with disposable TLS identities, fault injection, directional byte counts and resource limits in isolated Linux networks.
+
+### Changed
+- Pin fetched source revisions and the optional POSIX archive. Allow an explicit libsodium library path.
+
 ## [0.11.53] - 2026-11-01
 ### Fixed
 - Require complete hexadecimal cluster-key input and preserve current/previous keys when replacement allocation fails during rotation.

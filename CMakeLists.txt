@@ -36,16 +36,18 @@ pkg_check_modules(FUSE REQUIRED fuse3) # For FUSE 3.x
 include(FetchContent)
 
 # Fetch libsodium at a pinned version to avoid system dependency variation
+# libsodium 1.0.19 | SPDX-License-Identifier: ISC
 FetchContent_Declare(
   libsodium
   GIT_REPOSITORY https://github.com/jedisct1/libsodium.git
-  GIT_TAG 1.0.19 # Stable tag
-  GIT_SHALLOW TRUE
+  GIT_TAG 26ea6b443361a9a95b0b3541114fb67902c2ce20
 )
 FetchContent_MakeAvailable(libsodium)
 
 set(SODIUM_INCLUDE_DIRS ${libsodium_SOURCE_DIR}/src/libsodium/include)
-set(SODIUM_LIBRARIES sodium)
+# Upstream does not build a CMake target. Permit a verified static archive
+# instead of silently picking the first -lsodium on the system link path.
+find_library(SODIUM_LIBRARIES NAMES sodium REQUIRED)
 
 # Find Boost for the REST server
 set(Boost_USE_STATIC_LIBS ON)
@@ -53,10 +55,11 @@ find_package(Boost REQUIRED COMPONENTS system)
 
 # Fetch zstd
 message(STATUS "Fetching zstd from source to ensure consistent version v1.5.5...")
+# zstd v1.5.5 | SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0-only
 FetchContent_Declare(
   zstd
   GIT_REPOSITORY https://github.com/facebook/zstd.git
-  GIT_TAG v1.5.5 # Stable tag
+  GIT_TAG 63779c798237346c2b245c546c40b72a5a5913fe
   SOURCE_SUBDIR build/cmake # Use the CMakeLists.txt in build/cmake as the top-level one
 )
 # Set options for zstd build. Respect any values provided on the
@@ -68,10 +71,11 @@ option(ZSTD_BUILD_SHARED "Build zstd shared library" OFF)
 FetchContent_MakeAvailable(zstd)
 
 # Fetch cpp-base32 (cppcodec)
+# cppcodec v0.2 | SPDX-License-Identifier: MIT
 FetchContent_Declare(
   cppcodec
   GIT_REPOSITORY https://github.com/tplgy/cppcodec.git
-  GIT_TAG v0.2 # Using specific tag for stability
+  GIT_TAG 302dc28f8fd5c8bf2ea8d7212aed3be884d5d166
 )
 # Disable tests for cppcodec to avoid build issues with its Catch2 version
 set(CPPCODEC_BUILD_TESTS OFF CACHE BOOL "Disable cppcodec tests" FORCE)
@@ -80,11 +84,11 @@ set(BUILD_TESTING OFF CACHE BOOL "Disable testing for cppcodec subproject" FORCE
 FetchContent_MakeAvailable(cppcodec)
 set(BUILD_TESTING ON CACHE BOOL "Enable testing for main project" FORCE) # Re-enable for main project
 
-# Corrected FetchContent Declaration for Google Test
+# GoogleTest v1.14.0 | SPDX-License-Identifier: BSD-3-Clause
 FetchContent_Declare(
     googletest
     GIT_REPOSITORY https://github.com/google/googletest.git
-    GIT_TAG v1.14.0  # Specify the correct branch/tag
+    GIT_TAG f8d7d77c06936315286eb55f8de22cd23c188571
     SOURCE_DIR ${CMAKE_BINARY_DIR}/dependencies/googletest
 )
 # Make GoogleTest available
@@ -114,10 +118,11 @@ set(Protobuf_USE_STATIC_LIBS ON)
 find_package(Protobuf REQUIRED)
 
 # Fetch yaml-cpp
+# yaml-cpp 0.8.0 | SPDX-License-Identifier: MIT
 FetchContent_Declare(
   yaml-cpp
   GIT_REPOSITORY https://github.com/jbeder/yaml-cpp.git
-  GIT_TAG 0.8.0 # Corrected tag
+  GIT_TAG f7320141120f720aecc4c32be25586e7da9eb978
 )
 FetchContent_MakeAvailable(yaml-cpp)
 
@@ -318,11 +323,11 @@ add_subdirectory(src/utilities)
 enable_testing()
 add_subdirectory(tests)
 
-# ⭐ NEW CODE
+# Catch2 v3.5.2 | SPDX-License-Identifier: BSL-1.0
 FetchContent_Declare(
     Catch2
     GIT_REPOSITORY https://github.com/catchorg/Catch2.git
-    GIT_TAG v3.5.2
+    GIT_TAG 05e10dfccc28c7f973727c54f850237d07d5e10f
 )
 FetchContent_MakeAvailable(Catch2)
 add_executable(health_tests tests/test_health.cpp)

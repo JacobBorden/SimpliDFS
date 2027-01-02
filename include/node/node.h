@@ -17,6 +17,7 @@
 #include "utilities/filesystem.h"
 #include "utilities/message.h"
 #include "utilities/networkexception.h"
+#include "utilities/private_pilot.hpp"
 #include "utilities/rbac.h"
 #include "utilities/replica_read.h"
 #include "utilities/server.h"
@@ -56,6 +57,10 @@ private:
                    uint32_t uid) {
     const auto endpoint = simplidfs::parseReplicaEndpoint(address);
     if (!endpoint)
+      return false;
+    if (const auto pilot = simplidfs::pilot::active();
+        pilot && (endpoint->second == pilot->metadataPort ||
+                  endpoint->second == server.GetPort()))
       return false;
     try {
       const auto &[ip, port] = *endpoint;
@@ -181,6 +186,8 @@ public:
       : nodeName(name), server(port),
         fileSystem(compression_level, cipher_algo), checkpointPath(statePath) {
     const bool policyLoaded = rbacPolicy.loadFromFile("rbac_policy.yaml");
+    if (!policyLoaded && simplidfs::pilot::active())
+      throw std::runtime_error("missing private node access policy");
     std::cerr << "Node " << nodeName
               << " RBAC policy path=rbac_policy.yaml loaded=" << policyLoaded
               << std::endl;
@@ -219,8 +226,8 @@ public:
       std::cerr << "Node " << nodeName
                 << ": CRITICAL - Failed to start server listening on port "
                 << server.GetPort() << "." << std::endl;
-      // Depending on desired behavior, could throw an exception or set an error
-      // state. For now, just log and don't start other threads.
+      if (simplidfs::pilot::active())
+        throw std::runtime_error("private listener failed");
       return;
     }
     std::cout << "Node " << nodeName << ": Server started successfully on port "
@@ -255,7 +262,7 @@ public:
   /**
    * @brief Registers this node with the MetadataManager.
    * Sends a RegisterNode message containing this node's name, address
-   * (placeholder), and listening port.
+   * and listening port. Private pilots advertise the loopback forward.
    * @param metadataManagerAddress The IP address or hostname of the
    * MetadataManager.
    * @param metadataManagerPort The port number of the MetadataManager.
@@ -268,14 +275,16 @@ public:
     msg._Filename =
         this->nodeName; // Using _Filename to carry the node identifier
     std::string localAddr = "127.0.0.1";
-    try {
-      Networking::Client tmpClient;
-      localAddr = tmpClient.GetLocalIPAddress();
-    } catch (const std::exception &e) {
-      Logger::getInstance().log(
-          LogLevel::WARN,
-          "Failed to get local IP address: " + std::string(e.what()) +
-              ". Defaulting to 127.0.0.1");
+    if (!simplidfs::pilot::active()) {
+      try {
+        Networking::Client tmpClient;
+        localAddr = tmpClient.GetLocalIPAddress();
+      } catch (const std::exception &e) {
+        Logger::getInstance().log(
+            LogLevel::WARN,
+            "Failed to get local IP address: " + std::string(e.what()) +
+                ". Defaulting to 127.0.0.1");
+      }
     }
     msg._NodeAddress = localAddr;           // Node's actual address
     msg._NodePort = this->server.GetPort(); // Node's listening port
@@ -288,7 +297,6 @@ public:
       }
     }
 
-    // This function would make a network call to the MetadataManager
     sendMessageToMetadataManager(metadataManagerAddress, metadataManagerPort,
                                  msg);
     std::cout << "Node " << nodeName
@@ -304,6 +312,11 @@ public:
   void listenForRequests() {
     while (server.ServerIsRunning()) {
       Networking::ClientConnection client = server.Accept();
+      if (simplidfs::pilot::active() &&
+          server.getClients().size() > simplidfs::pilot::ClientLimit) {
+        server.DisconnectClient(client);
+        continue;
+      }
       std::thread clientThread(&Node::handleClient, this, client);
       clientThread.detach();
     }
@@ -341,6 +354,17 @@ public:
       }
       std::string request_str(request_vector.begin(), request_vector.end());
       Message message = Message::Deserialize(request_str);
+      if (simplidfs::pilot::active() &&
+          (message._Filename.size() > 255 || message._Offset < 0 ||
+           static_cast<uint64_t>(message._Offset) >
+               simplidfs::pilot::FileLimit ||
+           message._Content.size() > simplidfs::pilot::FileLimit -
+                                         static_cast<size_t>(message._Offset) ||
+           message._Size > simplidfs::pilot::FileLimit ||
+           message._Type == MessageType::ReplicateFileCommand)) {
+        server.Send("EIO", client);
+        return;
+      }
 
       auto allowed = [&](const std::string &op) {
         if (!rbacPolicy.isAllowed(message._Uid, op)) {
@@ -585,8 +609,8 @@ public:
    * MetadataManager.
    * @param metadataManagerPort The port number of the MetadataManager.
    * @param message The Message object to send.
-   * @note This method currently uses STUBs for actual network sending via
-   * NetworkingLibrary.
+   * Pilot registration and heartbeat require an explicit matching
+   * acknowledgement.
    */
   bool sendMessageToMetadataManager(const std::string &metadataManagerAddress,
                                     int metadataManagerPort,
@@ -594,6 +618,8 @@ public:
     try {
       Networking::Client client(metadataManagerAddress.c_str(),
                                 metadataManagerPort);
+      if (simplidfs::pilot::active())
+        return acknowledged(client, message);
       std::string serializedMessage = Message::Serialize(message);
       client.Send(serializedMessage.c_str());
       std::vector<char> response_vector = client.Receive();
@@ -624,6 +650,46 @@ public:
   }
 
 private:
+  // The caller owns the connection for the entire request/response pair.
+  bool acknowledged(Networking::Client &client, const Message &message) const {
+    if (client.Send(Message::Serialize(message).c_str()) <= 0)
+      return false;
+    const auto data = client.Receive();
+    if (!client.IsConnected() || data.empty())
+      return false;
+    const auto reply =
+        Message::Deserialize(std::string(data.begin(), data.end()));
+    return reply._Type == message._Type && reply._ErrorCode == 0 &&
+           reply._Filename == nodeName;
+  }
+
+  // The heartbeat thread alone owns this link. A fresh TLS handshake for
+  // every idle heartbeat can dominate the monthly transfer budget.
+  void privateHeartbeats(const std::string &address, int port,
+                         int intervalSeconds) {
+    Message heartbeat{};
+    heartbeat._Type = MessageType::Heartbeat;
+    heartbeat._Filename = nodeName;
+    heartbeat._NodeAddress = "127.0.0.1";
+    heartbeat._NodePort = server.GetPort();
+    std::unique_ptr<Networking::Client> connection;
+    for (;;) {
+      // main registers immediately after starting the listener.
+      std::this_thread::sleep_for(std::chrono::seconds(intervalSeconds));
+      try {
+        if (!connection)
+          connection =
+              std::make_unique<Networking::Client>(address.c_str(), port);
+        if (acknowledged(*connection, heartbeat))
+          continue;
+      } catch (const std::exception &) {
+        // Discard a broken or ambiguous stream before re-registering.
+      }
+      connection.reset();
+      registerWithMetadataManager(address, port);
+    }
+  }
+
   /**
    * @brief Periodically sends heartbeat messages to the MetadataManager.
    * This method runs in a separate thread.
@@ -634,6 +700,11 @@ private:
    */
   void sendHeartbeatPeriodically(const std::string &metadataManagerAddress,
                                  int metadataManagerPort, int intervalSeconds) {
+    if (simplidfs::pilot::active()) {
+      privateHeartbeats(metadataManagerAddress, metadataManagerPort,
+                        intervalSeconds);
+      return;
+    }
     while (true) {
       Message msg;
       msg._Type = MessageType::Heartbeat;
